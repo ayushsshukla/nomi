@@ -1,0 +1,29 @@
+namespace nomi.riscv
+
+/// The model against the recorded behaviour of the real PicoRV32.
+priv fn check_model(group: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for name in program_names(group)? {
+        let program = read_program(group, name)?
+        let board = Board.new(program.image, RAM_WORDS)
+        let model = Model.new()
+        model.run(mut board, 1_000_000)
+        assert model.trapped
+        std.test.assert_eq("$group/$name", first_difference(board.writes, expected_writes(program)), "")
+    }
+}
+
+test "the model matches PicoRV32 on its own instruction tests" {
+    provide { std.sys.Host } { check_model("upstream")? }
+}
+
+test "the model matches PicoRV32 on compiled C programs" {
+    provide { std.sys.Host } { check_model("extra")? }
+}
+
+test "the model matches PicoRV32 on trapping instructions" {
+    provide { std.sys.Host } { check_model("traps")? }
+}
+
+test "the model matches PicoRV32 on random programs" {
+    provide { std.sys.Host } { check_model("random")? }
+}

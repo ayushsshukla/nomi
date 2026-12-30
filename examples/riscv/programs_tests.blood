@@ -1,0 +1,66 @@
+/// Reads the programs and write logs that `tools/riscv/golden.py` recorded from PicoRV32.
+namespace nomi.riscv
+
+/// 128 KiB, like the memory the logs were recorded with.
+priv const RAM_WORDS: u64 = 32768
+
+/// The only programs where this core and PicoRV32 differ on purpose. PicoRV32 lets a misaligned
+/// store reach the bus, at the address rounded down, and only then traps. This core does not.
+priv fn is_misaligned_store(name: str) -> bool {
+    match name {
+        "sw_misaligned_1" | "sw_misaligned_2" | "sh_misaligned_1" | "sh_misaligned_3" => true
+        _ => false
+    }
+}
+
+priv struct Program {
+    name: str
+    image: Vec<u64>
+    /// What PicoRV32 wrote.
+    writes: Vec<Access>
+}
+
+/// What this core has to write: the same, without the write of a misaligned store.
+priv fn expected_writes(p: Program) -> Vec<Access> {
+    let writes = p.writes.clone()
+    if is_misaligned_store(p.name) { writes.truncate(writes.len() - 1) }
+    writes
+}
+
+/// `blood test` may start in the workspace or in this package.
+priv fn programs_path(rest: str) -> str needs { std.sys.Fs } {
+    let from_root = "examples/riscv/programs/$rest"
+    if std.sys.Fs.exists(from_root) ?? false { from_root } else { "programs/$rest" }
+}
+
+priv fn program_names(group: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(programs_path("$group/names.txt"))?.trim().lines()
+}
+
+priv fn read_program(group: str, name: str) -> Program needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let image: Vec<u64> = []
+    for line in std.sys.Fs.read_text(programs_path("$group/$name.hex"))?.trim().lines() {
+        image.push(std.num.parse_u64_radix(line, 16)?)
+    }
+    let writes: Vec<Access> = []
+    for line in std.sys.Fs.read_text(programs_path("$group/$name.log"))?.trim().lines() {
+        if line == "trap" { break }
+        let parts = line.split(" ")
+        writes.push(Access {
+            address: std.num.parse_u64_radix(parts[0], 16)?
+            strobes: std.num.parse_u64_radix(parts[1], 16)?
+            data: std.num.parse_u64_radix(parts[2], 16)?
+        })
+    }
+    Program { name: name.clone(), image: move image, writes: move writes }
+}
+
+/// "" when both logs are the same, otherwise the first place where they differ.
+priv fn first_difference(got: [Access], want: [Access]) -> str {
+    for i in 0..got.len() {
+        if i >= want.len() { return "extra write $i: ${got[i]}" }
+        if got[i] != want[i] { return "write $i: got ${got[i]}, want ${want[i]}" }
+    }
+    if got.len() < want.len() { return "missing write ${got.len()}: ${want[got.len()]}" }
+    ""
+}

@@ -1,0 +1,148 @@
+/// RV32I as plain code: one instruction at a time, with no clock and no circuit.
+/// It is written from the instruction set manual, not from the core, so that each can check the other.
+namespace nomi.riscv
+
+/// The registers and the program counter. Values are 32 bits, held in the low half of a `u64`.
+pub struct Model {
+    pub x: Vec<u64>
+    pub pc: u64
+    pub trapped: bool
+}
+
+const LOW: u64 = 0xffff_ffff
+
+pub fn Model.new() -> Model { Model { x: Vec.filled(32, 0), pc: 0, trapped: false } }
+
+/// Runs until a trap, for at most `limit` instructions. Returns how many ran.
+pub fn Model.run(mut m: Model, mut board: Board, limit: u64) -> u64 {
+    let count: u64 = 0
+    while count < limit && !m.trapped {
+        m.step(mut board)
+        count += 1
+    }
+    count
+}
+
+/// Runs one instruction. A trapping instruction changes nothing but `trapped`.
+pub fn Model.step(mut m: Model, mut board: Board) {
+    if m.trapped { return }
+    let word = board.read(m.pc)
+    let rd = field(word, 11, 7)
+    let funct3 = field(word, 14, 12)
+    let a = m.x[field(word, 19, 15)]
+    let c = m.x[field(word, 24, 20)]
+    let funct7 = field(word, 31, 25)
+    let i = signed(field(word, 31, 20), 12)
+    let next = (m.pc + 4) & LOW
+    match field(word, 6, 0) {
+        0b011_0111 => m.finish(rd, .Some(word & 0xffff_f000), next)
+        0b001_0111 => m.finish(rd, .Some((m.pc + (word & 0xffff_f000)) & LOW), next)
+        0b110_1111 => m.finish(rd, .Some(next), (m.pc + jump_offset(word)) & LOW)
+        0b110_0111 if funct3 == 0 => m.finish(rd, .Some(next), (a + i) & 0xffff_fffe)
+        0b110_0011 if funct3 != 2 && funct3 != 3 => {
+            let to = if condition(funct3, a, c) { (m.pc + branch_offset(word)) & LOW } else { next }
+            m.finish(0, .None, to)
+        }
+        0b000_0011 => m.load(board, funct3, (a + i) & LOW, rd, next)
+        0b010_0011 => {
+            let offset = signed(funct7 << 5 | rd, 12)
+            m.store(mut board, funct3, (a + offset) & LOW, c, next)
+        }
+        0b001_0011 => {
+            let amount = field(word, 24, 20)
+            let y = if funct3 == 1 || funct3 == 5 { amount } else { i }
+            let fits = if funct3 == 1 { funct7 == 0 } else { funct3 != 5 || funct7 == 0 || funct7 == 0x20 }
+            if fits { m.finish(rd, .Some(compute(funct3, funct3 == 5 && funct7 == 0x20, a, y)), next) } else { m.trapped = true }
+        }
+        0b011_0011 => {
+            let fits = funct7 == 0 || funct7 == 0x20 && (funct3 == 0 || funct3 == 5)
+            if fits { m.finish(rd, .Some(compute(funct3, funct7 == 0x20, a, c)), next) } else { m.trapped = true }
+        }
+        0b000_1111 if funct3 == 0 => m.finish(0, .None, next)
+        _ => m.trapped = true
+    }
+}
+
+/// Moves on to `next`, unless that address is misaligned.
+priv fn Model.finish(mut m: Model, rd: u64, value: Option<u64>, next: u64) {
+    if next % 4 != 0 {
+        m.trapped = true
+        return
+    }
+    if value is .Some(v) && rd != 0 { m.x[rd] = v }
+    m.pc = next
+}
+
+priv fn Model.load(mut m: Model, board: Board, funct3: u64, address: u64, rd: u64, next: u64) {
+    let size = funct3 % 4
+    if size == 3 || funct3 == 6 || address % (1u64 << size) != 0 {
+        m.trapped = true
+        return
+    }
+    let raw = board.read(address) >> (8 * (address % 4))
+    let value = match funct3 {
+        0 => signed(raw & 0xff, 8)
+        1 => signed(raw & 0xffff, 16)
+        4 => raw & 0xff
+        5 => raw & 0xffff
+        _ => raw
+    }
+    m.finish(rd, .Some(value), next)
+}
+
+priv fn Model.store(mut m: Model, mut board: Board, size: u64, address: u64, value: u64, next: u64) {
+    if size > 2 || address % (1u64 << size) != 0 {
+        m.trapped = true
+        return
+    }
+    let offset = address % 4
+    let bytes = (1u64 << (1u64 << size)) - 1
+    board.write(address - offset, bytes << offset, (value << (8 * offset)) & LOW)
+    m.finish(0, .None, next)
+}
+
+/// The arithmetic behind both register and immediate operations. `other` means SUB or SRA.
+priv fn compute(funct3: u64, other: bool, a: u64, c: u64) -> u64 {
+    let amount = c % 32
+    match funct3 {
+        0 => if other { (a + (LOW + 1) - c) & LOW } else { (a + c) & LOW }
+        1 => (a << amount) & LOW
+        2 => if to_signed(a) < to_signed(c) { 1 } else { 0 }
+        3 => if a < c { 1 } else { 0 }
+        4 => a ^ c
+        5 => if other { (to_signed(a) >> amount.to_i64()).to_u64() & LOW } else { a >> amount }
+        6 => a | c
+        _ => a & c
+    }
+}
+
+priv fn condition(funct3: u64, a: u64, c: u64) -> bool {
+    match funct3 {
+        0 => a == c
+        1 => a != c
+        4 => to_signed(a) < to_signed(c)
+        5 => to_signed(a) >= to_signed(c)
+        6 => a < c
+        _ => a >= c
+    }
+}
+
+priv fn field(word: u64, hi: u64, lo: u64) -> u64 { (word >> lo) % (1u64 << (hi - lo + 1)) }
+
+/// Widens a `width`-bit two's-complement value to 32 bits.
+priv fn signed(value: u64, width: u64) -> u64 {
+    let top = 1u64 << (width - 1)
+    ((value ^ top) + (LOW + 1) - top) & LOW
+}
+
+priv fn to_signed(value: u64) -> i64 { value.to_u32().to_i32().to_i64() }
+
+priv fn branch_offset(word: u64) -> u64 {
+    let high = field(word, 31, 31) << 12 | field(word, 7, 7) << 11
+    signed(high | field(word, 30, 25) << 5 | field(word, 11, 8) << 1, 13)
+}
+
+priv fn jump_offset(word: u64) -> u64 {
+    let high = field(word, 31, 31) << 20 | field(word, 19, 12) << 12
+    signed(high | field(word, 20, 20) << 11 | field(word, 30, 21) << 1, 21)
+}

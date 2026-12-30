@@ -1,0 +1,59 @@
+/// The outside of the processor: memory, a console port, and a record of every write.
+namespace nomi.riscv
+
+/// Writes to this address are console output. They reach no memory.
+pub const CONSOLE: u64 = 0x1000_0000
+
+/// One write seen on the bus. Bytes that `strobes` leaves out are 0 in `data`.
+@derive(Copy, Eq, Show)
+pub struct Access {
+    pub address: u64
+    pub strobes: u64
+    pub data: u64
+}
+
+/// Memory from address 0, and the writes made so far.
+pub struct Board {
+    pub ram: Vec<u64>
+    pub writes: Vec<Access>
+}
+
+/// `words` 32-bit words of memory that start with `image`, then zeros.
+pub fn Board.new(image: [u64], words: u64) -> Board {
+    let ram: Vec<u64> = Vec.filled(words, 0)
+    for i in 0..image.len() { ram[i] = image[i] }
+    Board { ram: move ram, writes: [] }
+}
+
+/// The word that holds `address`, or 0 outside memory.
+pub fn Board.read(board: Board, address: u64) -> u64 {
+    let at = address >> 2
+    if at < board.ram.len() { board.ram[at] } else { 0 }
+}
+
+/// Records a write and changes the bytes that `strobes` selects.
+pub fn Board.write(mut board: Board, address: u64, strobes: u64, data: u64) {
+    let selected = byte_mask(strobes)
+    let kept = data & selected
+    board.writes.push(Access { address, strobes, data: kept })
+    let at = address >> 2
+    if at < board.ram.len() { board.ram[at] = board.ram[at] & (0xffff_ffff ^ selected) | kept }
+}
+
+/// All the text written to the console.
+pub fn Board.console(board: Board) -> str {
+    let bytes: Vec<u8> = []
+    for w in board.writes {
+        if w.address == CONSOLE { bytes.push(w.data.to_u8()) }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Turns one strobe bit per byte into a mask over the word.
+pub fn byte_mask(strobes: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..4 {
+        if (strobes >> i) & 1 == 1 { out |= 0xffu64 << (8 * i) }
+    }
+    out
+}

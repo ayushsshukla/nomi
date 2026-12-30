@@ -1,0 +1,8 @@
+/// `nomi.riscv`: an RV32I processor built with nomi, and its tests against PicoRV32.
+Package {
+    name: "nomi.riscv"
+    version: "0.1.0"
+    deps: [Dep { name: "nomi" }]
+    caps: []
+    test_caps: [.Fs]
+}
