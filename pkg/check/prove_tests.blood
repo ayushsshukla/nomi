@@ -1,0 +1,160 @@
+namespace nomi.check
+
+test "a counter that wraps in time is proved" {
+    let r = prove(nomi.elaborate(counter(3, 5, 5))?)
+    assert r.verdict == .Proved { states: 6, depth: 5 }
+    assert r.checks == 1
+    assert r.steps == 12
+    assert r.covers[0].status == .Reached { cycle: 5 }
+}
+
+test "a violation comes with the shortest run" {
+    let c = nomi.elaborate(counter(3, 6, 3))?
+    let r = prove(c)
+    assert r.verdict == .Violated { property: "in_range", cycle: 4, inputs: [[1], [1], [1], [1], [0]] }
+}
+
+test "a check on the inputs can fail in the reset state" {
+    let b = nomi.Builder.new("direct")
+    let x = b.input("x", 2)
+    let r = b.reg("r", 2)
+    b.drive(r, x)
+    let ok = b.eq_lit(x, 3)
+    let low = b.not(ok)
+    b.check("not_three", low)
+    let found = prove(nomi.elaborate(b.finish())?)
+    assert found.verdict == .Violated { property: "not_three", cycle: 0, inputs: [[3]] }
+}
+
+priv fn limited(assumed: u64) -> nomi.Netlist {
+    let b = nomi.Builder.new("limited")
+    let x = b.input("x", 2)
+    let r = b.reg("r", 2)
+    b.drive(r, x)
+    let top = b.lit(assumed, 2)
+    let small = b.ltu(x, top)
+    b.assume("small", small)
+    let two = b.lit(2, 2)
+    let ok = b.ltu(r, two)
+    b.check("r_small", ok)
+    let three = b.eq_lit(r, 3)
+    b.cover("three", three)
+    b.finish()
+}
+
+test "assumptions limit the inputs and make a cover unreachable" {
+    let r = prove(nomi.elaborate(limited(2))?)
+    assert r.verdict == .Proved { states: 2, depth: 1 }
+    assert r.covers[0].status == .Unreachable
+    assert r.missed_covers() == ["three"]
+    assert r.text().contains("Cover three can never be reached")
+    assert prove(nomi.elaborate(limited(3))?).verdict is .Violated { cycle: 1, .. }
+}
+
+test "assumptions that allow nothing at reset are not a proof" {
+    let r = prove(nomi.elaborate(limited(0))?)
+    assert r.verdict == .Unknown(.NoLegalInput)
+    assert !r.is_proved()
+}
+
+test "a state where the assumptions allow nothing is counted" {
+    let b = nomi.Builder.new("dead_end")
+    let x = b.input("x", 1)
+    let r = b.reg("r", 1)
+    b.drive(r, x)
+    let open = b.not(r)
+    b.assume("r_low", open)
+    b.check("open", open)
+    let found = prove(nomi.elaborate(b.finish())?)
+    assert found.is_proved()
+    assert found.dead_ends == 1
+    assert found.text().contains("In 1 reachable states")
+}
+
+test "a search that stops early says so" {
+    let c = nomi.elaborate(counter(4, 12, 12))?
+    let deep = prove(c, Options { max_depth: .Some(3) })
+    assert deep.verdict == .Bounded { states: 4, depth: 4, reason: .MaxDepth }
+    assert deep.covers[0].status == .NotReached
+    let small = prove(c, Options { max_states: 5 })
+    assert small.verdict == .Bounded { states: 5, depth: 5, reason: .MaxStates }
+    let short = prove(c, Options { max_steps: 5 })
+    assert short.verdict == .Bounded { states: 3, depth: 2, reason: .MaxSteps }
+    assert !short.is_proved()
+}
+
+test "limits that are never met do not weaken a proof" {
+    let c = nomi.elaborate(counter(3, 5, 5))?
+    let r = prove(c, Options { max_depth: .Some(5), max_states: 6, max_steps: 12 })
+    assert r.verdict == .Proved { states: 6, depth: 5 }
+}
+
+test "listed input values never give a proof unless they are all there" {
+    let c = nomi.elaborate(counter(3, 5, 5))?
+    let one = prove(c, Options { choices: [Choice { port: "en", values: [1] }] })
+    assert one.verdict == .Bounded { states: 6, depth: 6, reason: .InputsRestricted }
+    let both = prove(c, Options { choices: [Choice { port: "en", values: [1, 0, 1] }] })
+    assert both.is_proved()
+    for bad in [Choice { port: "no", values: [1] }, Choice { port: "en", values: [2] }, Choice { port: "en", values: [] }] {
+        assert prove(c, Options { choices: [bad.clone()] }).verdict == .Unknown(.BadChoice { port: bad.port.clone() })
+    }
+}
+
+test "too many input bits are refused before any work" {
+    let b = nomi.Builder.new("wide")
+    let x = b.input("x", 64)
+    let y = b.input("y", 32)
+    let any = b.any(x)
+    let _ = y
+    b.check("any", any)
+    let c = nomi.elaborate(b.finish())?
+    let r = prove(c)
+    assert r.verdict == .Unknown(.InputsTooWide { bits: 96, most: 12 })
+    assert r.steps == 0
+    let few = prove(c, Options { choices: [
+        Choice { port: "x", values: [std.u64.MAX, 7, 9] }
+        Choice { port: "y", values: [0] }
+    ] })
+    assert few.verdict is .Bounded { reason: .InputsRestricted, .. }
+}
+
+test "a circuit with nothing to check is not proved" {
+    let r = prove(nomi.elaborate(ring_fifo(false))?)
+    assert r.verdict == .Unknown(.NothingToCheck)
+}
+
+test "a queue keeps its count, and breaks without its guard" {
+    let good = prove(nomi.elaborate(shift_fifo(true))?)
+    assert good.is_proved()
+    assert good.missed_covers().is_empty()
+    let bad = prove(nomi.elaborate(shift_fifo(false))?)
+    assert bad.verdict is .Violated { cycle: 3, .. }
+}
+
+test "states in wide registers and memories are kept apart" {
+    // A 64-bit register, a 7-bit one and a 3-word memory do not fit in one word.
+    let b = nomi.Builder.new("wide_state")
+    let on = b.input("on", 1)
+    let big = b.reg("big", 64, 1)
+    let left = b.lit(1, 2)
+    let moved = b.shl(big, left)
+    let top = b.bit(big, 63)
+    let bottom = b.zext(top, 64)
+    let turned = b.or(moved, bottom)
+    b.drive_when(big, on, turned)
+    let bank = b.mem("bank", 33, 3, [5])
+    let at = b.reg("at", 2)
+    let end = b.eq_lit(at, 2)
+    let one = b.lit(1, 2)
+    let up = b.add(at, one)
+    let zero = b.lit(0, 2)
+    let next = b.mux(end, zero, up)
+    b.drive_when(at, on, next)
+    let word = b.slice(big, 32, 0)
+    b.write(bank, on, at, word)
+    let some = b.any(big)
+    b.check("one_bit_set", some)
+    let r = prove(nomi.elaborate(b.finish())?)
+    // Everything repeats after 192 steps, except that only the reset state still holds the 5.
+    assert r.verdict == .Proved { states: 193, depth: 192 }
+}

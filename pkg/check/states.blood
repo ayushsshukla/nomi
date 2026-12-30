@@ -1,0 +1,150 @@
+/// A set of circuit states, each packed into a few 64-bit words.
+namespace nomi.check
+
+/// Where one register or memory word lives in a packed state.
+@derive(Copy)
+priv struct Slot { word: u32, shift: u8, mask: u64 }
+
+/// How to pack the parts of a state that can change. Registers with no next value and memories
+/// with no write port always hold their first value, so they are left out.
+priv struct Packing {
+    // Words per state, at least 1.
+    stride: u64
+    regs: Vec<u64>
+    reg_slots: Vec<Slot>
+    mems: Vec<u64>
+    // The words of all `mems`, one memory after another.
+    mem_slots: Vec<Slot>
+}
+
+/// Gives out bits from the lowest up. A value never crosses into the next word.
+@derive(Copy)
+priv struct Cursor { word: u64, used: u64 }
+
+priv fn next_slot(mut at: Cursor, width: nomi.Width) -> Slot {
+    let w = width.to_u64()
+    if at.used + w > 64 {
+        at.word += 1
+        at.used = 0
+    }
+    let s = Slot { word: at.word.to_u32(), shift: at.used.to_u8(), mask: nomi.mask(width) }
+    at.used += w
+    s
+}
+
+priv fn packing_of(c: nomi.Circuit) -> Packing {
+    let p = Packing { stride: 1, regs: [], reg_slots: [], mems: [], mem_slots: [] }
+    let at = Cursor { word: 0, used: 0 }
+    for i in 0..c.regs().len() {
+        let n = c.netlist().node(c.regs()[i])
+        if n.op is .Reg { next: .Some(_), .. } {
+            p.regs.push(i)
+            p.reg_slots.push(next_slot(mut at, n.width))
+        }
+    }
+    for m in 0..c.netlist().mems.len() {
+        if c.netlist().mems[m].write.is_none() { continue }
+        p.mems.push(m)
+        for _ in 0..c.netlist().mems[m].depth { p.mem_slots.push(next_slot(mut at, c.netlist().mems[m].width)) }
+    }
+    p.stride = at.word + 1
+    p
+}
+
+priv fn pack(p: Packing, s: nomi.State, mut out: Vec<u64>) {
+    for i in 0..out.len() { out[i] = 0 }
+    for i in 0..p.regs.len() {
+        let t = p.reg_slots[i]
+        out[t.word.to_u64()] |= s.regs[p.regs[i]] << t.shift.to_u64()
+    }
+    let k: u64 = 0
+    for m in p.mems {
+        for a in 0..s.mems[m].len() {
+            let t = p.mem_slots[k]
+            out[t.word.to_u64()] |= s.mems[m][a] << t.shift.to_u64()
+            k += 1
+        }
+    }
+}
+
+/// Writes the packed state at `from` over the parts of `s` that can change.
+priv fn unpack(p: Packing, words: [u64], from: u64, mut s: nomi.State) {
+    for i in 0..p.regs.len() {
+        let t = p.reg_slots[i]
+        s.regs[p.regs[i]] = (words[from + t.word.to_u64()] >> t.shift.to_u64()) & t.mask
+    }
+    let k: u64 = 0
+    for m in p.mems {
+        for a in 0..s.mems[m].len() {
+            let t = p.mem_slots[k]
+            s.mems[m][a] = (words[from + t.word.to_u64()] >> t.shift.to_u64()) & t.mask
+            k += 1
+        }
+    }
+}
+
+/// Every state found so far, in the order found, with how each was first reached.
+priv struct States {
+    stride: u64
+    words: Vec<u64>
+    // The state before this one, and the input row that led here. Unused for state 0.
+    parent: Vec<u32>
+    via: Vec<u32>
+    // Clock edges from reset.
+    depth: Vec<u32>
+    // Open-addressed table of state numbers plus 1. Its length is a power of 2.
+    table: Vec<u32>
+}
+
+priv fn states_new(stride: u64) -> States {
+    States { stride, words: [], parent: [], via: [], depth: [], table: Vec.filled(1024, 0) }
+}
+
+@overflow(wrap)
+priv fn hash_words(words: [u64], from: u64, count: u64) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15
+    for i in 0..count {
+        h = (h ^ words[from + i]) * 0xbf58_476d_1ce4_e5b9
+        h = h ^ (h >> 29)
+    }
+    h = h * 0x94d0_49bb_1331_11eb
+    h ^ (h >> 32)
+}
+
+/// The place of `key` in the table: where it is, or the empty place where it belongs.
+priv fn place_of(s: States, key: Vec<u64>) -> u64 {
+    let wrap = s.table.len() - 1
+    let at = hash_words(key, 0, s.stride) & wrap
+    loop {
+        let id = s.table[at].to_u64()
+        if id == 0 { return at }
+        let from = (id - 1) * s.stride
+        let same = for i in 0..s.stride {
+            if s.words[from + i] != key[i] { break false }
+        } else { true }
+        if same { return at }
+        at = (at + 1) & wrap
+    }
+}
+
+/// Adds a state that is not in the set yet, at the empty place `at`.
+priv fn add_state(mut s: States, at: u64, key: Vec<u64>, parent: u32, via: u32, depth: u32) {
+    for w in key { s.words.push(w) }
+    s.parent.push(parent)
+    s.via.push(via)
+    s.depth.push(depth)
+    let count = s.parent.len()
+    s.table[at] = count.to_u32()
+    if count * 2 > s.table.len() { grow(mut s) }
+}
+
+priv fn grow(mut s: States) {
+    let size = s.table.len() * 2
+    let table: Vec<u32> = Vec.filled(size, 0)
+    for i in 0..s.parent.len() {
+        let at = hash_words(s.words, i * s.stride, s.stride) & (size - 1)
+        while table[at] != 0 { at = (at + 1) & (size - 1) }
+        table[at] = (i + 1).to_u32()
+    }
+    s.table = move table
+}

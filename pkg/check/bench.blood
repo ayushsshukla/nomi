@@ -1,0 +1,30 @@
+/// Speed checks for the engines. Run them with `blood bench -k bench_prove`.
+namespace nomi.check.bench
+
+/// `count` registers of `width` bits that each add their own input bit, so every combination of
+/// values can be reached.
+priv fn grid(count: u64, width: nomi.Width) -> nomi.Netlist {
+    let b = nomi.Builder.new("grid")
+    let sum = b.lit(0, width)
+    for i in 0..count {
+        let on = b.input("on$i", 1)
+        let q = b.reg("q$i", width)
+        let step = b.zext(on, width)
+        let next = b.add(q, step)
+        b.drive(q, next)
+        sum = b.xor(sum, q)
+    }
+    let zero = b.lit(0, width)
+    let ok = b.geu(sum, zero)
+    b.check("true", ok)
+    b.finish()
+}
+
+/// A full search of 65536 states with 16 inputs each, which is 1048576 steps.
+pub fn bench_prove_65536_states(mut b: std.perf.Bencher) -> u64 {
+    let r = try nomi.elaborate(grid(4, 4))
+    let .Ok(c) = move r else { return 0 }
+    let steps: u64 = 0
+    while b.step() { steps += nomi.check.prove(c).steps }
+    steps
+}

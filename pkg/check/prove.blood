@@ -1,0 +1,152 @@
+/// Proves checks by visiting every reachable state.
+namespace nomi.check
+
+/// The most 64-bit words the kept states may use, about 500 MB.
+priv const MAX_WORDS: u64 = 1 << 26
+
+/// Tries every legal input in every state reachable from reset, nearest states first.
+///
+/// Each check is tested before the clock edge, with the inputs of that cycle. Inputs that break
+/// an assumption are skipped, and so is everything that could follow them.
+pub fn prove(c: nomi.Circuit, opts: Options = Options {}) -> Report {
+    let r = start_report(c, .Prove)
+    if r.checks == 0 && r.covers.is_empty() { return unknown(move r, .NothingToCheck) }
+    let ports = match move ports_of(c, opts.choices) {
+        .Ok(p) => p
+        .Err(e) => return unknown(move r, move e)
+    }
+    let rows = match move rows_of(ports, opts.max_input_bits) {
+        .Ok(v) => v
+        .Err(e) => return unknown(move r, move e)
+    }
+    explore(c, opts, rows, ports.restricted, move r)
+}
+
+/// An empty report for `c`, with every cover not reached.
+priv fn start_report(c: nomi.Circuit, engine: Engine) -> Report {
+    let covers: Vec<CoverResult> = []
+    let checks: u64 = 0
+    for p in c.netlist().properties {
+        if p.kind is .Cover { covers.push(CoverResult { name: p.name.clone(), status: .NotReached }) }
+        if p.kind is .Check { checks += 1 }
+    }
+    Report { verdict: .Unknown(.NothingToCheck), engine, checks, covers: move covers, steps: 0, dead_ends: 0, token: .None }
+}
+
+priv fn unknown(move r: Report, move reason: UnknownReason) -> Report {
+    r.verdict = .Unknown(move reason)
+    r
+}
+
+/// The condition of every cover, in the order of `Report.covers`.
+priv fn cover_conds(c: nomi.Circuit) -> Vec<nomi.NodeId> {
+    let ids: Vec<nomi.NodeId> = []
+    for p in c.netlist().properties {
+        if p.kind is .Cover { ids.push(p.cond) }
+    }
+    ids
+}
+
+/// Marks the covers that are 1 in `frame` and were not reached before.
+priv fn note_covers(conds: Vec<nomi.NodeId>, frame: nomi.Frame, cycle: u64, mut covers: Vec<CoverResult>) {
+    for i in 0..conds.len() {
+        if frame.get(conds[i]) == 1 && covers[i].status is .NotReached { covers[i].status = .Reached { cycle } }
+    }
+}
+
+priv fn explore(c: nomi.Circuit, opts: Options, rows: Rows, restricted: bool, move r: Report) -> Report {
+    let packing = packing_of(c)
+    let conds = cover_conds(c)
+    let states = states_new(packing.stride)
+    let state = nomi.State.reset(c)
+    let frame = nomi.Frame.new(c)
+    let key: Vec<u64> = Vec.filled(packing.stride, 0)
+    pack(packing, state, mut key)
+    let first = place_of(states, key)
+    add_state(mut states, first, key, 0, 0, 0)
+
+    let room = MAX_WORDS / packing.stride
+    let most = if opts.max_states < room { opts.max_states } else { room }
+    let full: StopReason = if opts.max_states < room { .MaxStates } else { .MaxMemory }
+    // Why some state was left out, and the length of the runs that were covered before that.
+    let stop: Option<StopReason> = .None
+    let covered: u64 = 0
+
+    let at: u64 = 0
+    while at < states.parent.len() {
+        let depth = states.depth[at].to_u64()
+        let legal = false
+        let clean = false
+        for row in 0..rows.count {
+            if r.steps >= opts.max_steps {
+                // The states at this depth are not all done, whatever stopped the search before.
+                if stop.is_none() || covered > depth { covered = depth }
+                let reason: StopReason = stop ?? .MaxSteps
+                r.verdict = .Bounded { states: states.parent.len(), depth: covered, reason }
+                return r
+            }
+            r.steps += 1
+            if !clean {
+                unpack(packing, states.words, at * packing.stride, mut state)
+                clean = true
+            }
+            nomi.evaluate(c, state, rows.flat.view_of()[row * rows.width..(row + 1) * rows.width], mut frame)
+            if !nomi.assumptions_hold(c, frame) { continue }
+            legal = true
+            note_covers(conds, frame, depth, mut r.covers)
+            if nomi.broken_check(c, frame) is .Some(p) {
+                let property = c.netlist().properties[p].name.clone()
+                r.verdict = .Violated { property, cycle: depth, inputs: path_to(states, rows, at, row) }
+                return r
+            }
+            state.advance(c, frame)
+            clean = false
+            pack(packing, state, mut key)
+            let place = place_of(states, key)
+            if states.table[place] != 0 { continue }
+            let deep = opts.max_depth is .Some(limit) && depth >= limit
+            if deep || states.parent.len() >= most {
+                // Kept states come in order of depth, so runs up to this cycle are all covered.
+                if stop.is_none() {
+                    stop = .Some(if deep { .MaxDepth } else { full })
+                    covered = depth + 1
+                }
+                continue
+            }
+            add_state(mut states, place, key, at.to_u32(), row.to_u32(), depth.to_u32() + 1)
+        }
+        if !legal {
+            if at == 0 { return unknown(move r, .NoLegalInput) }
+            r.dead_ends += 1
+        }
+        at += 1
+    }
+
+    let count = states.parent.len()
+    let deepest = states.depth[count - 1].to_u64()
+    if stop is .Some(reason) {
+        r.verdict = .Bounded { states: count, depth: covered, reason }
+    } else if restricted {
+        r.verdict = .Bounded { states: count, depth: deepest + 1, reason: .InputsRestricted }
+    } else {
+        r.verdict = .Proved { states: count, depth: deepest }
+        for i in 0..r.covers.len() {
+            if r.covers[i].status is .NotReached { r.covers[i].status = .Unreachable }
+        }
+    }
+    r
+}
+
+/// The input rows that lead from reset to state `at`, then `last`.
+priv fn path_to(states: States, rows: Rows, at: u64, last: u64) -> Vec<Vec<u64>> {
+    let steps: Vec<u64> = [last]
+    let i = at
+    while i != 0 {
+        steps.push(states.via[i].to_u64())
+        i = states.parent[i].to_u64()
+    }
+    steps.reverse()
+    let out: Vec<Vec<u64>> = []
+    for s in steps { out.push(rows.flat.slice(s * rows.width, (s + 1) * rows.width)) }
+    out
+}

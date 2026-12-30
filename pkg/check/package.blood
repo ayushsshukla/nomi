@@ -1,0 +1,7 @@
+/// `nomi.check`: proves, tests, compares and breaks circuits. No access to the outside world.
+Package {
+    name: "nomi.check"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "nomi" }]
+}

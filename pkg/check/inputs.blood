@@ -1,0 +1,80 @@
+/// The input values an engine may use.
+namespace nomi.check
+
+/// One input port. `values` is empty when the port is free to take any value.
+priv struct Port { width: nomi.Width, values: Vec<u64> }
+
+priv struct Ports {
+    list: Vec<Port>
+    // Whether some port has fewer values than its width allows.
+    restricted: bool
+}
+
+/// Matches `choices` to the input ports.
+priv fn ports_of(c: nomi.Circuit, choices: Vec<Choice>) -> Result<Ports, UnknownReason> {
+    let net = c.netlist()
+    let list: Vec<Port> = []
+    for id in c.inputs() { list.push(Port { width: net.node(id).width, values: [] }) }
+    let restricted = false
+    for ch in choices {
+        let at: Option<u64> = .None
+        for i in 0..list.len() {
+            if net.node(c.inputs()[i]).name == ch.port { at = .Some(i) }
+        }
+        let bad: UnknownReason = .BadChoice { port: ch.port.clone() }
+        let .Some(i) = at else { return .Err(bad) }
+        if ch.values.is_empty() || !list[i].values.is_empty() { return .Err(bad) }
+        let most = nomi.mask(list[i].width)
+        let sorted = ch.values.clone()
+        sorted.sort()
+        for v in sorted {
+            if v > most { return .Err(bad) }
+            let count = list[i].values.len()
+            if count == 0 || list[i].values[count - 1] != v { list[i].values.push(v) }
+        }
+        // `most` is one less than the number of values, which may not fit in 64 bits.
+        if list[i].values.len() - 1 < most { restricted = true }
+    }
+    .Ok(Ports { list: move list, restricted })
+}
+
+/// Every combination of input values, one row after another. The last port changes fastest.
+priv struct Rows { width: u64, count: u64, flat: Vec<u64> }
+
+/// The most input bits `prove` can be asked to try.
+priv const INPUT_BITS_LIMIT: u64 = 24
+
+priv fn rows_of(p: Ports, max_bits: u64) -> Result<Rows, UnknownReason> {
+    let most: u64 = if max_bits < INPUT_BITS_LIMIT { max_bits } else { INPUT_BITS_LIMIT }
+    let count: u64 = 1
+    let bits: u64 = 0
+    for port in p.list {
+        // Choices count as the bits needed to number them all.
+        bits += if port.values.is_empty() { port.width.to_u64() } else { index_bits(port.values.len()) }
+        if bits > most { continue }
+        count *= if port.values.is_empty() { 1 << port.width.to_u64() } else { port.values.len() }
+    }
+    if bits > most { return .Err(.InputsTooWide { bits, most }) }
+    let width = p.list.len()
+    let flat: Vec<u64> = Vec.filled(count * width, 0)
+    for r in 0..count {
+        let rest = r
+        let i = width
+        while i > 0 {
+            i -= 1
+            let free = p.list[i].values.is_empty()
+            let n: u64 = if free { 1 << p.list[i].width.to_u64() } else { p.list[i].values.len() }
+            let k = rest % n
+            flat[r * width + i] = if free { k } else { p.list[i].values[k] }
+            rest = rest / n
+        }
+    }
+    .Ok(Rows { width, count, flat: move flat })
+}
+
+/// The bits needed to number `n` things.
+priv fn index_bits(n: u64) -> u64 {
+    let w: u64 = 0
+    while w < 63 && (1u64 << w) < n { w += 1 }
+    w
+}

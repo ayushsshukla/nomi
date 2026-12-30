@@ -1,0 +1,100 @@
+/// Small circuits shared by the tests in this package.
+namespace nomi.check
+
+/// Counts up while `en` is 1 and goes back to 0 after `top`. `limit` is what the check allows.
+priv fn counter(width: nomi.Width, top: u64, limit: u64) -> nomi.Netlist {
+    let b = nomi.Builder.new("counter")
+    let en = b.input("en", 1)
+    let q = b.reg("q", width)
+    let one = b.lit(1, width)
+    let up = b.add(q, one)
+    let zero = b.lit(0, width)
+    let at_top = b.eq_lit(q, top)
+    let next = b.mux(at_top, zero, up)
+    b.drive_when(q, en, next)
+    b.output("count", q)
+    let most = b.lit(limit, width)
+    let ok = b.geu(most, q)
+    b.check("in_range", ok)
+    b.cover("at_top", at_top)
+    b.finish()
+}
+
+/// Two 1-bit places that shift towards the output. `guard` keeps a push into a full queue out.
+priv fn shift_fifo(guard: bool) -> nomi.Netlist {
+    let b = nomi.Builder.new("shift_fifo")
+    let push = b.input("push", 1)
+    let din = b.input("din", 1)
+    let pop = b.input("pop", 1)
+    let v0 = b.reg("v0", 1)
+    let v1 = b.reg("v1", 1)
+    let d0 = b.reg("d0", 1)
+    let d1 = b.reg("d1", 1)
+    let no_v1 = b.not(v1)
+    let ready = b.name(no_v1, "ready")
+    let take = if guard { b.and(push, ready) } else { push }
+    let give = b.and(pop, v0)
+    // After the pop, place 0 is taken from place 1. The new value goes to the first free place.
+    let kept0 = b.mux(give, v1, v0)
+    let not_give = b.not(give)
+    let kept1 = b.and(v1, not_give)
+    let next0 = b.or(kept0, take)
+    let both = b.and(kept0, take)
+    let next1 = b.or(kept1, both)
+    let data0 = b.mux(give, d1, d0)
+    b.drive(v0, next0)
+    b.drive(v1, next1)
+    let new0 = b.mux(kept0, data0, din)
+    b.drive(d0, new0)
+    let new1 = b.mux(both, din, d1)
+    b.drive(d1, new1)
+    b.output("ready", ready)
+    b.output("valid", v0)
+    b.output_when("dout", d0, v0)
+    // The number of values held must follow what goes in and out.
+    let count = b.reg("model_count", 2)
+    let in2 = b.zext(take, 2)
+    let out2 = b.zext(give, 2)
+    let more = b.add(count, in2)
+    let left = b.sub(more, out2)
+    b.drive(count, left)
+    let w0 = b.zext(v0, 2)
+    let w1 = b.zext(v1, 2)
+    let held = b.add(w0, w1)
+    let same = b.eq(count, held)
+    b.check("count_matches", same)
+    b.cover("full", v1)
+    b.finish()
+}
+
+/// The same queue as a 2-word memory with a read and a write position.
+/// With `stale` it shows the wrong word while a value waits.
+priv fn ring_fifo(stale: bool) -> nomi.Netlist {
+    let b = nomi.Builder.new("ring_fifo")
+    let pop = b.input("pop", 1)
+    let push = b.input("push", 1)
+    let din = b.input("din", 1)
+    let rd = b.reg("rd", 2)
+    let wr = b.reg("wr", 2)
+    let one = b.lit(1, 2)
+    let used = b.sub(wr, rd)
+    let full = b.eq_lit(used, 2)
+    let ready = b.not(full)
+    let valid = b.ne(wr, rd)
+    let take = b.and(push, ready)
+    let give = b.and(pop, valid)
+    let wr_next = b.add(wr, one)
+    let rd_next = b.add(rd, one)
+    b.drive_when(wr, take, wr_next)
+    b.drive_when(rd, give, rd_next)
+    let bank = b.mem("bank", 1, 2)
+    let wa = b.bit(wr, 0)
+    let ra = b.bit(rd, 0)
+    b.write(bank, take, wa, din)
+    let shown = if stale { b.not(ra) } else { ra }
+    let dout = b.read(bank, shown)
+    b.output("ready", ready)
+    b.output("valid", valid)
+    b.output_when("dout", dout, valid)
+    b.finish()
+}

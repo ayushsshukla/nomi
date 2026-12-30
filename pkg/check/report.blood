@@ -1,0 +1,161 @@
+/// What the engines are asked and what they answer.
+namespace nomi.check
+
+/// The only values one input port may take. It narrows the search, so nothing is `Proved` with it
+/// unless the list holds every value of the port.
+pub struct Choice { pub port: str, pub values: Vec<u64> }
+
+/// Limits and settings shared by every engine.
+pub struct Options {
+    /// `prove` keeps at most this many states.
+    pub max_states: u64 = 1_000_000
+    /// `prove` checks states up to this many clock edges after reset. `.None` for no limit.
+    pub max_depth: Option<u64> = .None
+    /// `prove` tries at most this many pairs of a state and an input.
+    pub max_steps: u64 = 100_000_000
+    /// `prove` refuses to start when all inputs together have more bits than this. At most 24.
+    pub max_input_bits: u64 = 12
+    /// Input ports that only take the listed values.
+    pub choices: Vec<Choice> = []
+    /// `fuzz` starts its random numbers here. The same seed gives the same runs.
+    pub seed: u64 = 1
+    /// How many runs from reset `fuzz` makes.
+    pub runs: u64 = 200
+    /// How many cycles each of those runs may last.
+    pub cycles: u64 = 60
+    /// How many shorter variants of a failing run `fuzz` tries.
+    pub shrinks: u64 = 2000
+    /// A `bt1_` token from an earlier `Report`. When set, `fuzz` only repeats that run.
+    pub replay: str = ""
+}
+
+/// Why `prove` did not cover every reachable state.
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    MaxStates
+    MaxDepth
+    MaxSteps
+    /// The kept states filled the memory set aside for them.
+    MaxMemory
+    /// Everything reachable with the listed `choices` was covered, but the ports have other values.
+    InputsRestricted
+}
+
+/// Why an engine has no answer at all.
+@derive(Eq, Show)
+pub enum UnknownReason {
+    /// Trying every input would take `bits` bits, or that many choices, and `most` were allowed.
+    InputsTooWide { bits: u64, most: u64 }
+    /// The assumptions rule out every input at reset, so every check would hold for no reason.
+    NoLegalInput
+    /// No random input met the assumptions at reset. There may still be one.
+    NoLegalInputFound
+    /// The circuit has no `Check` and no `Cover`.
+    NothingToCheck
+    /// A choice names no input port, is empty, repeats a port, or has a value that does not fit.
+    BadChoice { port: str }
+    /// The replay token is damaged, or was made for another circuit or other options.
+    BadReplay
+}
+
+/// What an engine found out about the `Check` properties.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// Every check holds in every reachable state for every legal input. `depth` is the most
+    /// clock edges any state needs to be reached.
+    Proved { states: u64, depth: u64 }
+    /// Every check held in all legal runs of `depth` cycles, using the listed choices if any.
+    /// Longer runs were not all covered, or not every input value was tried.
+    Bounded { states: u64, depth: u64, reason: StopReason }
+    /// Every check held in random runs. This is evidence, not proof. `cycles` counts all runs.
+    Sampled { runs: u64, cycles: u64 }
+    /// `property` is 0 in cycle `cycle`. `inputs` has one row per cycle from reset up to that one,
+    /// each in `Circuit.inputs` order. `prove` gives the shortest run there is.
+    Violated { property: str, cycle: u64, inputs: Vec<Vec<u64>> }
+    Unknown(UnknownReason)
+}
+
+/// What an engine found out about one `Cover` property.
+@derive(Copy, Eq, Show)
+pub enum CoverStatus {
+    /// First seen in this cycle.
+    Reached { cycle: u64 }
+    /// Proved to be 0 in every reachable state.
+    Unreachable
+    /// Not seen, but not everything was tried.
+    NotReached
+}
+
+pub struct CoverResult { pub name: str, pub status: CoverStatus }
+
+/// Which engine gave the verdict.
+@derive(Copy, Eq, Show)
+pub enum Engine { Prove, Fuzz }
+
+pub struct Report {
+    pub verdict: Verdict
+    pub engine: Engine
+    /// How many `Check` properties the verdict is about.
+    pub checks: u64
+    pub covers: Vec<CoverResult>
+    /// How many pairs of a state and an input were run.
+    pub steps: u64
+    /// Reachable states where the assumptions allow no input. Runs that enter one just end,
+    /// which usually means that the assumptions contradict each other. Only `prove` counts them.
+    pub dead_ends: u64
+    /// Repeats a failing `fuzz` run through `Options.replay`.
+    pub token: Option<str>
+}
+
+/// Whether every check was proved. Unreachable covers and dead ends are in `text`.
+pub fn Report.is_proved(r: Report) -> bool { r.verdict is .Proved { .. } }
+
+/// The covers that were not reached, by name.
+pub fn Report.missed_covers(r: Report) -> Vec<str> {
+    let names: Vec<str> = []
+    for c in r.covers {
+        if !(c.status is .Reached { .. }) { names.push(c.name.clone()) }
+    }
+    names
+}
+
+priv fn stop_text(reason: StopReason) -> str {
+    match reason {
+        .MaxStates => "the state limit"
+        .MaxDepth => "the depth limit"
+        .MaxSteps => "the step limit"
+        .MaxMemory => "the memory limit"
+        .InputsRestricted => "the listed input choices"
+    }
+}
+
+priv fn unknown_text(reason: UnknownReason) -> str {
+    match reason {
+        .InputsTooWide { bits, most } => "the inputs need $bits bits and the limit is $most"
+        .NoLegalInput => "the assumptions allow no input at reset"
+        .NoLegalInputFound => "no random input met the assumptions at reset"
+        .NothingToCheck => "the circuit has no checks and no covers"
+        .BadChoice { port } => "the choice for $port does not fit an input port"
+        .BadReplay => "the replay token does not fit this circuit"
+    }
+}
+
+/// The report in one short paragraph.
+pub fn Report.text(r: Report) -> str {
+    let out = match r.verdict {
+        .Proved { states, depth } => "Proved ${r.checks} checks over all $states reachable states, up to $depth clock edges from reset."
+        .Bounded { states, depth, reason } => "Not proved: ${r.checks} checks held in all runs of $depth cycles over $states states, stopped by ${stop_text(reason)}."
+        .Sampled { runs, cycles } => "Not proved: ${r.checks} checks held in $runs random runs, $cycles cycles in total."
+        .Violated { property, cycle, .. } => "Violated: $property is 0 in cycle $cycle."
+        .Unknown(reason) => "Unknown: ${unknown_text(reason)}."
+    }
+    for c in r.covers {
+        match c.status {
+            .Reached { .. } => {}
+            .Unreachable => out.push(" Cover ${c.name} can never be reached.")
+            .NotReached => out.push(" Cover ${c.name} was not reached.")
+        }
+    }
+    if r.dead_ends > 0 { out.push(" In ${r.dead_ends} reachable states the assumptions allow no input.") }
+    out
+}
