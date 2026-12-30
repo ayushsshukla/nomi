@@ -4,6 +4,10 @@
 
 <p align="center">Hardware you can prove, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
 
+<p align="center"><img src="assets/demo.gif" alt="Claude drafts an arbiter with nomi. A check fails because one requester starves. One patch later all three checks are proved, and the Verilog is written. Then a RISC-V core makes the same bus writes as PicoRV32." width="820"></p>
+
+<p align="center"><sub>Claude working with nomi. The results are real; waiting is cut and long output is trimmed.</sub></p>
+
 nomi is a library for designing and checking digital hardware. You describe a circuit once, and simulation, proof, equivalence checking, mutation testing and Verilog output all read the same compiled form.
 
 > **Early days.** nomi is 0.1, and Blood itself is pre-alpha. Expect both to change.
