@@ -1,0 +1,117 @@
+/// Measures how good a circuit's checks are.
+namespace nomi.agent
+
+/// Would the checks notice a mistake? Breaks the design in small ways, one at a time.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MutateRequest {
+    pub id: str
+    /// The most changes to try. Large circuits get fewer, and `tried` says how many.
+    pub mutants: u64 = 500
+    /// Lists every change, not only those that were missed or not settled.
+    pub full: bool = false
+    /// The most changes listed.
+    pub limit: u64 = 20
+    pub options: Search = Search {}
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum MutantOutcome {
+    /// A check failed, or a cover became unreachable.
+    Caught
+    /// Every check passed although an output is wrong. A check is missing.
+    Missed
+    /// Proved to behave like the original, so there is nothing to notice.
+    Same
+    /// It could not be settled whether the change matters.
+    Undecided
+}
+
+/// One change to the design.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct MutantInfo {
+    pub change: str
+    pub at: str
+    pub outcome: MutantOutcome
+    /// caught: the check or cover that noticed.
+    @std.Json(omit_empty: true)
+    pub by: Option<str> = .None
+    /// missed: an output that is wrong in the last cycle of `steps`.
+    @std.Json(omit_empty: true)
+    pub output: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub cycle: Option<u64> = .None
+    /// missed: inputs that show the difference.
+    @std.Json(omit_empty: true)
+    pub steps: Vec<Step> = []
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct MutateReply {
+    pub id: str
+    pub rev: str
+    pub spec: str
+    /// The verdict on the unchanged design. When it is `violated` or `unknown`, nothing is tried.
+    pub baseline: Verdict
+    /// Changes that are possible, and how many of them were tried.
+    pub possible: u64
+    pub tried: u64
+    pub caught: u64
+    pub missed: u64
+    pub same: u64
+    pub undecided: u64
+    @std.Json(omit_empty: true)
+    pub mutants: Vec<MutantInfo> = []
+    @std.Json(omit_empty: true)
+    pub more: Option<u64> = .None
+    pub message: str
+}
+
+/// Changes the design in one place at a time and runs its own checks on each version.
+pub fn Session.mutate(s: Session, r: MutateRequest) -> MutateReply fails { Refused } {
+    let h = find(s, r.id)?
+    let c = ready(r.id, h, s.limits.problems)?
+    if r.mutants == 0 { fail refuse(.NothingToDo, r.id, "mutants is 0.") }
+    if r.options.replay is .Some(_) { fail bad_request("replay", "A token repeats one run, so it is of no use here.") }
+    if !(r.options.engine is .Auto) { fail bad_request("engine", "mutate always chooses the engine itself.") }
+    let opts = options_of(s.limits, h.doc, r.options, 1)?
+    // Each change is checked and then compared, so its share of the work is at least two sets of random runs.
+    let one = std.num.max(r.options.runs * r.options.cycles * h.doc.signals.len() * 2, 1)
+    opts.mutants = std.num.min(r.mutants, std.num.max(s.limits.check_work / one, 1))
+    opts.max_steps = std.num.max(opts.max_steps / (opts.mutants * 2), r.options.runs * r.options.cycles)
+    let report = nomi.check.mutate(c, opts)
+    refuse_bad_input(r.id, report.baseline)?
+
+    let out = MutateReply {
+        id: r.id.clone(), rev: h.rev.clone(), spec: h.spec_hash.clone(), baseline: findings(c, report.baseline, r.options, "").verdict,
+        possible: report.sites, tried: report.mutants.len(), caught: report.caught, missed: report.missed, same: report.same, undecided: report.undecided,
+        message: mutate_text(report),
+    }
+    for m in report.mutants {
+        let info = MutantInfo { change: m.text.clone(), at: m.at.clone(), outcome: .Undecided }
+        match m.outcome {
+            .Caught { by } => {
+                info.outcome = .Caught
+                info.by = .Some(by.clone())
+            }
+            .Missed { output, inputs } => {
+                info.outcome = .Missed
+                info.output = .Some(output.clone())
+                info.cycle = .Some(inputs.len() - 1)
+                info.steps = steps_of(c, inputs)
+            }
+            .Same => { info.outcome = .Same }
+            .Undecided => {}
+        }
+        if r.full || info.outcome is .Missed | .Undecided { out.mutants.push(info) }
+    }
+    out.more = trim(mut out.mutants, r.limit)
+    out
+}
+
+/// The first line of the engine's own summary. The rest is in `mutants`.
+priv fn mutate_text(r: nomi.check.MutationReport) -> str {
+    if r.sites == 0 { return "There is nothing to change, because no output depends on any logic." }
+    r.text().lines()[0].clone()
+}

@@ -1,0 +1,127 @@
+/// Compares two loaded circuits.
+namespace nomi.agent
+
+/// Whether two circuits give the same outputs. Both must be loaded and have the same ports.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct EquivRequest {
+    /// The circuit that is right. Its assumptions limit the inputs.
+    pub reference: str
+    /// The circuit to compare with it.
+    pub candidate: str
+    pub options: Search = Search {}
+}
+
+/// A circuit that took part.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Party { pub id: str, pub rev: str, pub spec: str }
+
+/// How an output differs in the last cycle of the violation.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Difference {
+    pub output: str
+    pub expected: nomi.json.Num
+    pub actual: nomi.json.Num
+    /// Whether the output is valid in the reference and in the candidate, when the two disagree on that.
+    @std.Json(omit_empty: true)
+    pub valid: Vec<bool> = []
+}
+
+/// The verdict is about the outputs only. The checks of the two circuits play no part.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct EquivReply {
+    pub reference: Party
+    pub candidate: Party
+    @std.Json(omit_empty: true)
+    pub difference: Option<Difference> = .None
+    /// `checks` has one entry per output. `look_at` names signals of the candidate. `reads` has
+    /// signals of both, with `ref.` or `new.` in front.
+    @std.Json(flatten)
+    pub found: Findings
+}
+
+/// Compares the outputs in every cycle, for all inputs the reference's assumptions allow.
+pub fn Session.equiv(s: Session, r: EquivRequest) -> EquivReply fails { Refused } {
+    let old = find(s, r.reference)?
+    let new = find(s, r.candidate)?
+    let x = ready(r.reference, old, s.limits.problems)?
+    let y = ready(r.candidate, new, s.limits.problems)?
+    let joined = join(x, y, s.limits.problems)?
+    let c = nomi.elaborate(move joined) catch {
+        nomi.Faults { list } => fail refuse_all([from_fault(f) for f in list], s.limits.problems, .None),
+    }
+    let opts = options_of(s.limits, new.doc, r.options, 2)?
+    let report = search(c, r.options.engine, opts)
+    refuse_bad_input(r.candidate, report)?
+    let found = findings(c, report, r.options, "new.")
+    let difference: Option<Difference> = .None
+    if report.verdict is .Violated { property, cycle, inputs } {
+        difference = .Some(difference_of(c, x, y, property, inputs))
+        found.message = "Violated: output $property differs in cycle $cycle."
+    } else {
+        // The joined circuit has one check per output, and no covers whose names could be hit here.
+        found.message = found.message.replace(" check", " output")
+    }
+    EquivReply {
+        reference: Party { id: r.reference.clone(), rev: old.rev.clone(), spec: old.spec_hash.clone() }
+        candidate: Party { id: r.candidate.clone(), rev: new.rev.clone(), spec: new.spec_hash.clone() }
+        difference: move difference
+        found: move found
+    }
+}
+
+priv fn join(x: nomi.Circuit, y: nomi.Circuit, most: u64) -> nomi.Netlist fails { Refused } {
+    nomi.check.miter(x, y) catch {
+        nomi.check.PortsDiffer { list } => fail refuse_all([from_diff(d) for d in list], most, .None),
+    }
+}
+
+/// Loads the circuit that `equiv` checks under `id`, for drawing a violation. It has the inputs of
+/// both, and their signals and outputs with `ref.` and `new.` in front.
+pub fn Session.load_joined(mut s: Session, id: str, reference: str, candidate: str) -> Status fails { Refused } {
+    let x = ready(reference, find(s, reference)?, s.limits.problems)?
+    let y = ready(candidate, find(s, candidate)?, s.limits.problems)?
+    let doc = nomi.json.from_netlist(join(x, y, s.limits.problems)?)
+    s.load_doc(id, move doc)?
+}
+
+priv fn from_diff(d: nomi.check.PortDiff) -> Problem {
+    let message = match d.code {
+        .MissingInput => "The candidate has no input ${d.port}."
+        .ExtraInput => "The reference has no input ${d.port}."
+        .MissingOutput => "The candidate has no output ${d.port}."
+        .ExtraOutput => "The reference has no output ${d.port}."
+        .InputWidth | .OutputWidth => "${d.port} has ${bits(d.expected)} in the reference and ${bits(d.actual)} in the candidate."
+        .OutputValidity => "Only one of the two circuits says when ${d.port} is valid."
+    }
+    Problem { code: d.code.text(), at: d.port.clone(), expected: "${d.expected}", actual: "${d.actual}", message }
+}
+
+/// Reads both versions of the output from the joined circuit `c`.
+priv fn difference_of(c: nomi.Circuit, x: nomi.Circuit, y: nomi.Circuit, output: str, inputs: Vec<Vec<u64>>) -> Difference {
+    let trace = nomi.check.replay(c, inputs)
+    let last = trace.cycles.len() - 1
+    let d = Difference { output: output.clone(), expected: nomi.json.Num { value: 0 }, actual: nomi.json.Num { value: 0 } }
+    for o in c.netlist().outputs {
+        let v = trace.cycles[last][o.node.index.to_u64()]
+        if o.name == "ref.$output" { d.expected = nomi.json.Num { value: v } }
+        if o.name == "new.$output" { d.actual = nomi.json.Num { value: v } }
+    }
+    let one = valid_in(c, x, "ref.", output, trace.cycles[last])
+    let two = valid_in(c, y, "new.", output, trace.cycles[last])
+    if one != two { d.valid = [one, two] }
+    d
+}
+
+/// Whether `output` of the circuit `from` is valid, where `values` is a cycle of the joined circuit.
+priv fn valid_in(joined: nomi.Circuit, from: nomi.Circuit, prefix: str, output: str, values: Vec<u64>) -> bool {
+    for o in from.netlist().outputs {
+        if o.name != output { continue }
+        let .Some(v) = o.valid_when else { return true }
+        let node = from.netlist().node(v)
+        // Inputs are shared, so they keep their own name.
+        let name = if node.op is .Input { node.name.clone() } else { "$prefix${node.name}" }
+        if joined.netlist().find(name) is .Some(id) { return values[id.index.to_u64()] == 1 }
+    }
+    true
+}

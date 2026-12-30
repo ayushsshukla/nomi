@@ -1,0 +1,137 @@
+/// Writes a circuit, or a run of it, in formats that other tools read.
+namespace nomi.agent
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum EmitFormat {
+    /// The circuit as a Verilog module.
+    Verilog
+    /// The run in `steps` as a VCD file.
+    Vcd
+    /// The run in `steps` as text, one row per signal.
+    Wave
+    /// The words of `memory` after reset, in the format of `$$readmemh`.
+    Hex
+}
+
+/// A circuit as Verilog, a run as a waveform, or a memory as hex text.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct EmitRequest {
+    pub id: str
+    pub format: EmitFormat
+    /// vcd and wave: the inputs. The run stops at the first broken check, as `sim` does.
+    @std.Json(omit_empty: true)
+    pub steps: Vec<Step> = []
+    /// wave: the signals to draw. Every named one when left out.
+    @std.Json(omit_empty: true)
+    pub signals: Vec<str> = []
+    /// wave: draws only this many cycles, counted from the end.
+    pub last: u64 = 16
+    /// wave: uses only ASCII characters.
+    pub ascii: bool = false
+    /// hex: the memory.
+    @std.Json(omit_empty: true)
+    pub memory: Option<str> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct EmitReply {
+    pub id: str
+    pub rev: str
+    pub format: EmitFormat
+    pub text: str
+}
+
+/// Writes text in the chosen format.
+pub fn Session.emit(s: Session, r: EmitRequest) -> EmitReply fails { Refused } {
+    let h = find(s, r.id)?
+    let c = ready(r.id, h, s.limits.problems)?
+    let text = match r.format {
+        .Verilog => nomi.emit.verilog(c)
+        .Vcd => nomi.emit.vcd(c, record(s, r, h, c, std.u64.MAX)?.trace)
+        .Wave => {
+            let names: Vec<Problem> = []
+            for name in r.signals {
+                if !is_shown(c.netlist(), name) { names.push(no_signal(h.doc, name)) }
+            }
+            if !names.is_empty() { fail refuse_all(move names, s.limits.problems, .Some(h.rev.clone())) }
+            let run = record(s, r, h, c, std.num.max(r.last, 1))?
+            let drawn = nomi.emit.wave(c, run.trace, r.signals, r.ascii) catch { nomi.NoSignal { name } => fail Refused { problems: [no_signal(h.doc, name)] } }
+            renumbered(drawn, run.first)
+        }
+        .Hex => hex_of(h, c, r.memory, s.limits.recorded)?
+    }
+    EmitReply { id: r.id.clone(), rev: h.rev.clone(), format: r.format, text }
+}
+
+/// Whether `name` is a signal or an output.
+priv fn is_shown(net: nomi.Netlist, name: str) -> bool {
+    if net.find(name) is .Some(_) { return true }
+    for o in net.outputs {
+        if o.name == name { return true }
+    }
+    false
+}
+
+/// The end of a run, and the number of its first cycle.
+priv struct Recorded { trace: nomi.Trace, first: u64 }
+
+/// Runs the steps and keeps the last `keep` cycles.
+priv fn record(s: Session, r: EmitRequest, h: Held, c: nomi.Circuit, keep: u64) -> Recorded fails { Refused } {
+    let bad: Vec<Problem> = []
+    let drives = drives_of(h.doc, c, r.steps, mut bad)
+    if !bad.is_empty() { fail refuse_all(move bad, s.limits.problems, .Some(h.rev.clone())) }
+    let most = cycles_allowed(s, r.id, c.netlist(), r.steps)?
+    // A first run finds out how long it is, because it may stop early.
+    let ending = play(c, r.steps, drives, most) { _, _, _ => {} }
+    let kept = std.num.min(keep, ending.at_cycle + 1)
+    if ending.stop is .OverLimit || kept.saturating_mul(c.netlist().nodes.len()) > s.limits.recorded {
+        fail refuse(.OverLimit, r.id, "This run is too long to record. Use fewer cycles.")
+    }
+    let from = ending.at_cycle + 1 - kept
+    let out = Recorded { trace: nomi.Trace { cycles: [] }, first: from }
+    let _ = play(c, r.steps, drives, most) { cycle, frame, _ =>
+        if cycle >= from { out.trace.cycles.push(frame.values.clone()) }
+    }
+    out
+}
+
+/// Makes the cycle numbers in the first line of a waveform start at `first` instead of 0.
+priv fn renumbered(drawn: str, first: u64) -> str {
+    if first == 0 { return drawn.clone() }
+    let lines = drawn.lines()
+    let head = lines[0].clone()
+    let zero: u64 = head.find("0") ?? 0
+    let step: u64 = if head.contains(" 1") { (head.find_from("1", zero) ?? zero) - zero } else { 1 }
+    let line = head[0..zero].clone()
+    let numbers = std.text.split_whitespace(head)
+    // The first word is the label.
+    let cycles = numbers.len() - 1
+    for i in 0..cycles {
+        let at = zero + i * step
+        // A number that would touch the one before it is left out.
+        if i > 0 && at < line.len() + 1 { continue }
+        while line.len() < at { line.push(" ") }
+        line.push("${first + i}")
+    }
+    line.push(drawn[head.len()..drawn.len()])
+    line
+}
+
+priv fn hex_of(h: Held, c: nomi.Circuit, memory: Option<str>, most: u64) -> str fails { Refused } {
+    let mems: Vec<str> = [m.name.clone() for m in h.doc.memories]
+    if memory is .None && mems.len() != 1 {
+        fail bad_request("memory", if mems.is_empty() { "This circuit has no memory." } else { "Choose a memory: ${std.text.join(mems, ", ")}." })
+    }
+    let name = memory.clone() ?? mems[0].clone()
+    for m in c.netlist().mems {
+        if m.name != name { continue }
+        if m.depth > most { fail refuse(.OverLimit, name, "$name has ${m.depth} words and the most is $most.") }
+        let words: Vec<u64> = Vec.filled(m.depth, 0)
+        for i in 0..m.init.len() { words[i] = m.init[i] }
+        return nomi.emit.hex_words(words, m.width)
+    }
+    let p = Problem { code: nomi.json.MistakeCode.UnknownMemory.text(), at: name.clone(), message: "There is no memory called $name." }
+    fail Refused { problems: [p] }
+}

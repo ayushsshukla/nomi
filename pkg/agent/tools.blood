@@ -25,6 +25,10 @@ pub fn tools() -> Vec<Tool> {
         tool<PatchRequest>("patch", false, "Apply edits to the revision in base_rev, all or none. Properties and the logic only they use cannot be changed."),
         tool<ElaborateRequest>("elaborate", true, "Check whether a circuit is valid and list every mistake."),
         tool<SimRequest>("sim", true, "Run a circuit from reset with chosen inputs. Lists only changes and stops at the first broken check."),
+        tool<CheckRequest>("check", true, "Check every property. Only the verdict proved is a proof. A violation comes with the steps that show it and signals to look at."),
+        tool<EquivRequest>("equiv", true, "Check whether two loaded circuits give the same outputs for all inputs."),
+        tool<MutateRequest>("mutate", true, "Find gaps in the checks: break the design in small ways and list the changes that no check noticed."),
+        tool<EmitRequest>("emit", true, "Write a circuit as Verilog, a run as VCD or a text waveform, or a memory as hex."),
     ]
 }
 
@@ -40,6 +44,10 @@ pub fn Session.answer(mut s: Session, name: str, request: str) -> Option<Answer>
             "patch" => std.json.encode(s.patch(std.json.decode<PatchRequest>(request)?)?)
             "elaborate" => std.json.encode(s.elaborate(std.json.decode<ElaborateRequest>(request)?)?)
             "sim" => std.json.encode(s.sim(std.json.decode<SimRequest>(request)?)?)
+            "check" => std.json.encode(s.check(std.json.decode<CheckRequest>(request)?)?)
+            "equiv" => std.json.encode(s.equiv(std.json.decode<EquivRequest>(request)?)?)
+            "mutate" => std.json.encode(s.mutate(std.json.decode<MutateRequest>(request)?)?)
+            "emit" => std.json.encode(s.emit(std.json.decode<EmitRequest>(request)?)?)
             _ => return .None
         }
         .Some(Answer { ok: true, json })

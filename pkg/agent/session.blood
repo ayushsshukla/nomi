@@ -4,7 +4,6 @@
 namespace nomi.agent
 
 /// Limits that keep one request from using all time or memory.
-@derive(Copy)
 pub struct Limits {
     pub circuits: u64 = 64
     pub signals: u64 = 50_000
@@ -15,6 +14,15 @@ pub struct Limits {
     pub cycles: u64 = 100_000
     /// Clock cycles times signals of one simulation.
     pub work: u64 = 500_000_000
+    /// Signals times circuit evaluations of one check, comparison or mutation run.
+    pub check_work: u64 = 10_000_000_000
+    /// States a proof may keep, and the 64-bit words they may take.
+    pub states: u64 = 2_000_000
+    pub state_words: u64 = 33_554_432
+    /// The most `max_input_bits` may be.
+    pub input_bits: u64 = 16
+    /// Values recorded for a VCD file, and bytes of text in one answer.
+    pub recorded: u64 = 4_000_000
     /// Signal values listed in the changes of one simulation.
     pub values: u64 = 20_000
     /// Problems listed in one answer. The rest are only counted.
@@ -38,8 +46,8 @@ pub struct Session {
 }
 
 /// An empty session. Ids come from outside, so the table needs a random `key`.
-pub fn Session.new(key: std.crypto.SipKey, limits: Limits = Limits {}) -> Session {
-    Session { held: std.SecureMap.with_key(key), limits }
+pub fn Session.new(key: std.crypto.SipKey, move limits: Limits = Limits {}) -> Session {
+    Session { held: std.SecureMap.with_key(key), limits: move limits }
 }
 
 /// A circuit as JSON text's value. Its schema is the one of `nomi.json.Doc`.

@@ -1,0 +1,412 @@
+/// Asks the checking engines and reports exactly what they found out, and no more.
+namespace nomi.agent
+
+/// Which engine to use.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum EngineChoice {
+    /// Proves when that is possible, and uses random runs otherwise.
+    Auto
+    /// Visits every reachable state.
+    Prove
+    /// Makes random runs.
+    Fuzz
+}
+
+/// The only values an input may take during a check. This narrows what the verdict is about.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ChoiceList { pub input: str, pub values: Vec<nomi.json.Num> }
+
+/// How hard to look. Every field may be left out.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Search {
+    pub engine: EngineChoice = .Auto
+    /// The most states a proof may keep.
+    pub max_states: u64 = 1_000_000
+    /// The most clock edges after reset that a proof looks at. No limit when left out.
+    @std.Json(omit_empty: true)
+    pub max_depth: Option<u64> = .None
+    /// A proof does not start when all inputs together have more bits than this.
+    pub max_input_bits: u64 = 12
+    @std.Json(omit_empty: true)
+    pub choices: Vec<ChoiceList> = []
+    /// Where random numbers start. The same seed gives the same runs.
+    pub seed: u64 = 1
+    /// Random runs from reset.
+    pub runs: u64 = 1000
+    /// Cycles of each random run.
+    pub cycles: u64 = 100
+    /// A `token` from an earlier answer: repeats only that run.
+    @std.Json(omit_empty: true)
+    pub replay: Option<str> = .None
+}
+
+/// Whether the checks of a circuit hold.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct CheckRequest {
+    pub id: str
+    pub options: Search = Search {}
+}
+
+/// Only `Proved` is a proof.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Verdict {
+    /// Holds in every reachable state, for every input the assumptions allow.
+    Proved
+    /// Fails, and there is a run that shows it.
+    Violated
+    /// Holds in all runs up to a length, or with the listed input values. Not everything was covered.
+    Bounded
+    /// Held in random runs. Evidence, not proof.
+    Sampled
+    /// No answer.
+    Unknown
+}
+
+/// What is known about one check, or about one output when circuits are compared.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct CheckResult {
+    pub name: str
+    pub verdict: Verdict
+    /// It held in every run of this many cycles from reset, within any `choices`.
+    @std.Json(omit_empty: true)
+    pub held_cycles: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum CoverVerdict {
+    /// Seen in some run.
+    Reached
+    /// Proved to be 0 in every reachable state.
+    Unreachable
+    /// Not seen, but not everything was tried.
+    NotReached
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct CoverResult {
+    pub name: str
+    pub verdict: CoverVerdict
+    @std.Json(omit_empty: true)
+    pub cycle: Option<u64> = .None
+}
+
+/// A run from reset that breaks a check.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Violation {
+    /// The check, or the output that differs.
+    pub name: str
+    /// The first cycle is 0.
+    pub cycle: u64
+    /// The inputs, ready to be used as the `steps` of `sim`.
+    pub steps: Vec<Step>
+    /// The named signals the check reads, with their values in the failing cycle.
+    pub reads: Values
+    /// Named signals and memories of the design that can have caused it. Most of them are fine.
+    pub look_at: Vec<str>
+    @std.Json(omit_empty: true)
+    pub more: Option<u64> = .None
+}
+
+/// What was found out. All of it is about the circuit with exactly this `rev` and `spec`.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Findings {
+    pub verdict: Verdict
+    /// Why the answer is not a proof: `max_states`, `max_depth`, `max_steps`, `max_memory`,
+    /// `inputs_restricted`, `inputs_too_wide`, `no_legal_input`, `no_legal_input_found`, `nothing_to_check`.
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None
+    /// The same in a sentence or two.
+    pub message: str
+    pub engine: EngineChoice
+    /// States visited by a proof.
+    @std.Json(omit_empty: true)
+    pub states: Option<u64> = .None
+    /// For a proof, the most clock edges any state is away from reset.
+    @std.Json(omit_empty: true)
+    pub depth: Option<u64> = .None
+    /// Random runs made.
+    @std.Json(omit_empty: true)
+    pub runs: Option<u64> = .None
+    pub checks: Vec<CheckResult> = []
+    @std.Json(omit_empty: true)
+    pub covers: Vec<CoverResult> = []
+    /// Reachable states where the assumptions allow no input. They usually contradict each other there.
+    @std.Json(omit_empty: true)
+    pub dead_ends: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub violation: Option<Violation> = .None
+    /// Repeats a failing random run through `replay`.
+    @std.Json(omit_empty: true)
+    pub token: Option<str> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct CheckReply {
+    pub id: str
+    pub rev: str
+    pub spec: str
+    @std.Json(flatten)
+    pub found: Findings
+}
+
+/// The most names in `look_at`.
+priv const LOOK_AT: u64 = 24
+
+/// Checks every property of a valid circuit.
+pub fn Session.check(s: Session, r: CheckRequest) -> CheckReply fails { Refused } {
+    let h = find(s, r.id)?
+    let c = ready(r.id, h, s.limits.problems)?
+    let opts = options_of(s.limits, h.doc, r.options, 1)?
+    let report = search(c, r.options.engine, opts)
+    refuse_bad_input(r.id, report)?
+    CheckReply { id: r.id.clone(), rev: h.rev.clone(), spec: h.spec_hash.clone(), found: findings(c, report, r.options, "") }
+}
+
+/// Turns the request into engine options. `jobs` is how many circuits share the work limit.
+priv fn options_of(l: Limits, d: nomi.json.Doc, o: Search, jobs: u64) -> nomi.check.Options fails { Refused } {
+    over(o.max_states, l.states, "max_states")?
+    over(o.max_input_bits, l.input_bits, "max_input_bits")?
+    over(o.cycles, l.cycles, "cycles")?
+    let nodes = std.num.max(d.signals.len(), 1)
+    let share = l.check_work / nodes / jobs
+    if o.runs.saturating_mul(o.cycles) > std.num.max(share, 1) {
+        fail refuse(.OverLimit, "runs", "On this circuit runs times cycles can be at most $share.")
+    }
+    let choices: Vec<nomi.check.Choice> = [nomi.check.Choice { port: x.input.clone(), values: [v.value for v in x.values] } for x in o.choices]
+    nomi.check.Options {
+        max_states: o.max_states
+        max_words: l.state_words
+        max_depth: o.max_depth
+        max_steps: std.num.max(share, 1)
+        max_input_bits: o.max_input_bits
+        choices: move choices
+        seed: o.seed
+        runs: o.runs
+        cycles: o.cycles
+        shrinks: std.num.min(2000, share / std.num.max(o.cycles, 1))
+        replay: o.replay.clone() ?? ""
+    }
+}
+
+priv fn over(asked: u64, most: u64, field: str) fails { Refused } {
+    if asked <= most { return }
+    let p = refusal(.OverLimit, field, "$field can be at most $most.")
+    p.expected = "$most"
+    p.actual = "$asked"
+    fail Refused { problems: [p] }
+}
+
+priv fn search(c: nomi.Circuit, engine: EngineChoice, opts: nomi.check.Options) -> nomi.check.Report {
+    if !opts.replay.is_empty() { return nomi.check.fuzz(c, opts) }
+    match engine {
+        .Auto => nomi.check.run(c, opts)
+        .Prove => nomi.check.prove(c, opts)
+        .Fuzz => nomi.check.fuzz(c, opts)
+    }
+}
+
+/// Choices and tokens that do not fit are mistakes in the request, not answers about the circuit.
+priv fn refuse_bad_input(id: str, r: nomi.check.Report) fails { Refused } {
+    if r.verdict is .Unknown(.BadChoice { port }) {
+        fail bad_request(port, "The choices for $port do not fit: it must be an input, listed once, with values it can take.")
+    }
+    if r.verdict is .Unknown(.BadReplay) {
+        fail bad_request(id, "This token is damaged, or belongs to another circuit or other choices.")
+    }
+}
+
+priv fn stop_code(r: nomi.check.StopReason) -> str {
+    match r {
+        .MaxStates => "max_states"
+        .MaxDepth => "max_depth"
+        .MaxSteps => "max_steps"
+        .MaxMemory => "max_memory"
+        .InputsRestricted => "inputs_restricted"
+    }
+}
+
+priv fn unknown_code(r: nomi.check.UnknownReason) -> str {
+    match r {
+        .InputsTooWide { .. } => "inputs_too_wide"
+        .NoLegalInput => "no_legal_input"
+        .NoLegalInputFound => "no_legal_input_found"
+        .NothingToCheck => "nothing_to_check"
+        .BadChoice { .. } | .BadReplay => "bad_request"
+    }
+}
+
+/// Translates a report about `c`. In a joined circuit, `prefix` marks the signals worth looking at.
+priv fn findings(c: nomi.Circuit, r: nomi.check.Report, o: Search, prefix: str) -> Findings {
+    let f = Findings { verdict: .Unknown, message: r.text(), engine: if r.engine is .Prove { .Prove } else { .Fuzz } }
+    let held: Option<u64> = .None
+    match r.verdict {
+        .Proved { states, depth } => {
+            f.verdict = .Proved
+            f.states = .Some(states)
+            f.depth = .Some(depth)
+        }
+        .Bounded { states, depth, reason } => {
+            f.verdict = .Bounded
+            f.states = .Some(states)
+            f.reason = .Some(stop_code(reason))
+            held = .Some(depth)
+        }
+        .Sampled { runs, .. } => {
+            f.verdict = .Sampled
+            f.runs = .Some(runs)
+            // `run` turns to random runs without a violation only when it cannot try every input.
+            if o.engine is .Auto && o.replay is .None { f.reason = .Some("inputs_too_wide") }
+        }
+        .Violated { property, inputs, .. } => {
+            f.verdict = .Violated
+            f.violation = .Some(violation_of(c, r.verdict, property, inputs, prefix))
+        }
+        .Unknown(reason) => f.reason = .Some(unknown_code(reason))
+    }
+    if r.checks == 0 && !(f.verdict is .Unknown) {
+        // With no checks there is nothing a verdict could be about, whatever happened to the covers.
+        f.verdict = .Unknown
+        f.reason = .Some("nothing_to_check")
+    }
+    f.checks = check_results(c, r, f.verdict, held)
+    for x in r.covers {
+        let (verdict, cycle): (CoverVerdict, Option<u64>) = match x.status {
+            .Reached { cycle } => (.Reached, .Some(cycle))
+            .Unreachable => (.Unreachable, .None)
+            .NotReached => (.NotReached, .None)
+        }
+        f.covers.push(CoverResult { name: x.name.clone(), verdict, cycle })
+    }
+    if r.dead_ends > 0 { f.dead_ends = .Some(r.dead_ends) }
+    f.token = r.token.clone()
+    f
+}
+
+/// One result per check. After a violation the search stops, so only the checks that are 0 in the
+/// failing cycle are violated. A proof goes outward from reset, so the others are known to hold
+/// in all shorter runs. Random runs say nothing definite about them.
+priv fn check_results(c: nomi.Circuit, r: nomi.check.Report, all: Verdict, held: Option<u64>) -> Vec<CheckResult> {
+    let last: Vec<u64> = []
+    let shorter: Option<u64> = .None
+    if r.verdict is .Violated { cycle, inputs, .. } {
+        let trace = nomi.check.replay(c, inputs)
+        last = trace.cycles[cycle].clone()
+        if r.engine is .Prove && cycle > 0 { shorter = .Some(cycle) }
+    }
+    let out: Vec<CheckResult> = []
+    for p in c.netlist().properties {
+        if !(p.kind is .Check) { continue }
+        if last.is_empty() {
+            out.push(CheckResult { name: p.name.clone(), verdict: all, held_cycles: held })
+        } else if last[p.cond.index.to_u64()] == 0 {
+            out.push(CheckResult { name: p.name.clone(), verdict: .Violated })
+        } else {
+            out.push(CheckResult { name: p.name.clone(), verdict: .Unknown, held_cycles: shorter })
+        }
+    }
+    out
+}
+
+/// Describes the run in `inputs`, which breaks the check called `name` in its last cycle.
+priv fn violation_of(c: nomi.Circuit, verdict: nomi.check.Verdict, name: str, inputs: Vec<Vec<u64>>, prefix: str) -> Violation {
+    let trace = nomi.check.replay(c, inputs)
+    let last = inputs.len() - 1
+    let reads = Values { list: [] }
+    for p in c.netlist().properties {
+        if p.name != name || !(p.kind is .Check) { continue }
+        for id in read_by(c, p.cond) {
+            reads.list.push((c.netlist().node(id).name.clone(), nomi.json.Num { value: trace.cycles[last][id.index.to_u64()] }))
+        }
+    }
+    let look_at: Vec<str> = []
+    let behind = nomi.check.suspects(c, verdict)
+    for x in places(c, name, last) {
+        if x.1 && !behind.contains(x.0) { continue }
+        if x.0.starts_with(prefix) && !is_made_up(x.0) { look_at.push(x.0[prefix.len()..x.0.len()].clone()) }
+    }
+    let more = trim(mut look_at, LOOK_AT)
+    Violation { name: name.clone(), cycle: last, steps: steps_of(c, inputs), reads: move reads, look_at: move look_at, more }
+}
+
+/// The parts of the design that the check `name` can depend on in cycle `cycle`: signals, marked
+/// true, and memories. Inputs and logic that only properties use are left out, because the
+/// mistake is not there or cannot be repaired there.
+priv fn places(c: nomi.Circuit, name: str, cycle: u64) -> Vec<(str, bool)> {
+    let net = c.netlist()
+    let ends: Vec<nomi.NodeId> = []
+    for o in net.outputs {
+        ends.push(o.node)
+        if o.valid_when is .Some(v) { ends.push(v) }
+    }
+    let design = reach(net, move ends, nothing(net))
+    let used: Vec<bool> = Vec.filled(net.mems.len(), false)
+    let out: Vec<(str, bool)> = []
+    for p in net.properties {
+        if p.name != name || !(p.kind is .Check) { continue }
+        for id in nomi.cone(c, p.cond, cycle) {
+            let n: view nomi.Node = net.node(id)
+            if n.op is .Read { mem, .. } { used[mem.index.to_u64()] = true }
+            if n.op is .Input || (!net.outputs.is_empty() && !design.nodes[id.index.to_u64()]) { continue }
+            out.push((n.name.clone(), true))
+        }
+    }
+    for i in 0..net.mems.len() {
+        if used[i] && (net.outputs.is_empty() || design.mems[i]) { out.push((net.mems[i].name.clone(), false)) }
+    }
+    out
+}
+
+/// The nearest named signals behind `cond`, in declaration order. Constants are left out.
+priv fn read_by(c: nomi.Circuit, cond: nomi.NodeId) -> Vec<nomi.NodeId> {
+    let net = c.netlist()
+    let found: Vec<nomi.NodeId> = []
+    let seen: Vec<bool> = Vec.filled(net.nodes.len(), false)
+    let todo: Vec<nomi.NodeId> = [cond]
+    while (try todo.pop()).ok() is .Some(id) {
+        let i = id.index.to_u64()
+        if seen[i] { continue }
+        seen[i] = true
+        let op = net.nodes[i].op
+        if op is .Const { .. } { continue }
+        let leaf = op is .Input | .Reg { .. }
+        if leaf || (id != cond && !is_made_up(net.nodes[i].name)) { found.push(id) } else { op.each_input { x => todo.push(x) } }
+    }
+    found.sort()
+    found
+}
+
+/// Whether `Builder` made up this name, such as `_12`, also in a joined circuit.
+priv fn is_made_up(full: str) -> bool {
+    let name = if full.starts_with("ref.") || full.starts_with("new.") { full[4..full.len()].clone() } else { full.clone() }
+    if name.len() < 2 || name.byte(0) != '_' { return false }
+    for i in 1..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// Rows of input values as steps that only set what changes. Inputs start at 0.
+priv fn steps_of(c: nomi.Circuit, rows: Vec<Vec<u64>>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let now: Vec<u64> = Vec.filled(c.inputs().len(), 0)
+    for row in rows {
+        let set = Values { list: [] }
+        for i in 0..row.len() {
+            if row[i] == now[i] { continue }
+            now[i] = row[i]
+            set.list.push((c.netlist().node(c.inputs()[i]).name.clone(), nomi.json.Num { value: row[i] }))
+        }
+        if set.list.is_empty() && !steps.is_empty() {
+            steps[steps.len() - 1].cycles += 1
+        } else {
+            steps.push(Step { set: move set, cycles: 1 })
+        }
+    }
+    steps
+}

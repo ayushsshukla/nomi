@@ -4,5 +4,6 @@ Package {
     name: "nomi.agent"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "nomi" }, Dep { name: "nomi.json" }]
+    deps: [Dep { name: "nomi" }, Dep { name: "nomi.check" }, Dep { name: "nomi.emit" }, Dep { name: "nomi.json" }]
+    test_deps: [Dep { name: "nomi.circuits" }]
 }

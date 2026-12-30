@@ -2,7 +2,7 @@
 namespace nomi.agent
 
 /// Sets some inputs, then runs some clock cycles. Inputs keep their values until set again.
-@derive(std.Json, std.JsonSchema)
+@derive(Eq, std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields)
 pub struct Step {
     pub set: Values = Values { list: [] }
@@ -75,70 +75,89 @@ pub fn Session.sim(s: Session, r: SimRequest) -> SimReply fails { Refused } {
     let net = c.netlist()
     let bad: Vec<Problem> = []
     let probes = probes_of(h.doc, net, r, mut bad)
-    let drives = drives_of(h.doc, c, r, mut bad)
+    let drives = drives_of(h.doc, c, r.steps, mut bad)
     if !bad.is_empty() { fail refuse_all(move bad, s.limits.problems, .Some(h.rev.clone())) }
-    let total: u64 = 0
-    for step in r.steps { total = total.saturating_add(step.cycles) }
-    if total == 0 { fail refuse(.NothingToDo, r.id, "The steps add up to 0 cycles.") }
-    let most = std.num.min(s.limits.cycles, std.num.max(s.limits.work / std.num.max(net.nodes.len(), 1), 1))
+    let most = cycles_allowed(s, r.id, net, r.steps)?
 
     let out = SimReply { id: r.id.clone(), rev: h.rev.clone(), stop: .Done, checks: 0, at_cycle: 0, changes: [], end: Values { list: [] } }
     for p in net.properties {
         if p.kind is .Check { out.checks += 1 }
     }
-    let state = nomi.State.reset(c)
-    let frame = nomi.Frame.new(c)
-    let inputs: Vec<u64> = Vec.filled(c.inputs().len(), 0)
     let last: Vec<u64> = Vec.filled(probes.len(), 0)
     let covered: Vec<bool> = Vec.filled(net.properties.len(), false)
     let cut: u64 = 0
     let listed: u64 = 0
-    let cycle: u64 = 0
-    let running = true
-    for k in 0..r.steps.len() {
-        for (port, value) in drives[k] { inputs[port] = value }
-        for _ in 0..r.steps[k].cycles {
-            if cycle == most {
-                out.stop = .OverLimit
-                running = false
-                break
-            }
-            nomi.evaluate(c, state, inputs, mut frame)
-            out.at_cycle = cycle
-            let changed: Vec<(str, nomi.json.Num)> = []
-            for i in 0..probes.len() {
-                let v = frame.values[probes[i].node]
-                if cycle == 0 || v != last[i] { changed.push((probes[i].name.clone(), nomi.json.Num { value: v })) }
-                last[i] = v
-            }
-            if !changed.is_empty() {
-                if out.changes.len() < r.limit && listed + changed.len() <= s.limits.values {
-                    listed += changed.len()
-                    out.changes.push(Change { cycle, set: Values { list: move changed } })
-                } else {
-                    cut += 1
-                }
-            }
-            let stop = broken(net, frame)
-            // A cycle that the assumptions rule out covers nothing.
-            if !(stop is .Some(p) && net.properties[p].kind is .Assume) { note_covers(net, frame, mut covered) }
-            if stop is .Some(p) {
-                out.stop = if net.properties[p].kind is .Assume { .AssumeBroken } else { .CheckBroken }
-                out.property = .Some(net.properties[p].name.clone())
-                running = false
-                break
-            }
-            state.advance(c, frame)
-            cycle += 1
+    let ending = play(c, r.steps, drives, most) { cycle, frame, legal =>
+        let changed: Vec<(str, nomi.json.Num)> = []
+        for i in 0..probes.len() {
+            let v = frame.values[probes[i].node]
+            if cycle == 0 || v != last[i] { changed.push((probes[i].name.clone(), nomi.json.Num { value: v })) }
+            last[i] = v
         }
-        if !running { break }
+        if !changed.is_empty() {
+            if out.changes.len() < r.limit && listed + changed.len() <= s.limits.values {
+                listed += changed.len()
+                out.changes.push(Change { cycle, set: Values { list: move changed } })
+            } else {
+                cut += 1
+            }
+        }
+        // A cycle that the assumptions rule out covers nothing.
+        if legal { note_covers(net, frame, mut covered) }
     }
+    out.stop = ending.stop
+    out.property = ending.property.clone()
+    out.at_cycle = ending.at_cycle
     for i in 0..probes.len() { out.end.list.push((probes[i].name.clone(), nomi.json.Num { value: last[i] })) }
     for i in 0..covered.len() {
         if covered[i] { out.covered.push(net.properties[i].name.clone()) }
     }
     if cut > 0 { out.more = .Some(cut) }
     out
+}
+
+/// How a run ended.
+priv struct Ending { stop: StopReason, property: Option<str>, at_cycle: u64 }
+
+/// How many cycles the limits allow for these steps. Steps without any cycle are refused.
+priv fn cycles_allowed(s: Session, id: str, net: nomi.Netlist, steps: Vec<Step>) -> u64 fails { Refused } {
+    let total: u64 = 0
+    for step in steps { total = total.saturating_add(step.cycles) }
+    if total == 0 { fail refuse(.NothingToDo, id, "The steps add up to 0 cycles.") }
+    std.num.min(s.limits.cycles, std.num.max(s.limits.work / std.num.max(net.nodes.len(), 1), 1))
+}
+
+/// Runs the steps from reset, up to `most` cycles or the first broken check or assumption.
+/// `each` sees every cycle, the last one too, and whether the assumptions hold in it.
+priv fn play(
+    c: nomi.Circuit,
+    steps: Vec<Step>,
+    drives: Vec<Vec<(u64, u64)>>,
+    most: u64,
+    each: (u64, nomi.Frame, bool) -> (),
+) -> Ending {
+    let net = c.netlist()
+    let state = nomi.State.reset(c)
+    let frame = nomi.Frame.new(c)
+    let inputs: Vec<u64> = Vec.filled(c.inputs().len(), 0)
+    let cycle: u64 = 0
+    for k in 0..steps.len() {
+        for (port, value) in drives[k] { inputs[port] = value }
+        for _ in 0..steps[k].cycles {
+            if cycle == most { return Ending { stop: .OverLimit, property: .None, at_cycle: cycle - 1 } }
+            nomi.evaluate(c, state, inputs, mut frame)
+            let stop = broken(net, frame)
+            let ruled_out = stop is .Some(p) && net.properties[p].kind is .Assume
+            each(cycle, frame, !ruled_out)
+            if stop is .Some(p) {
+                let why: StopReason = if ruled_out { .AssumeBroken } else { .CheckBroken }
+                return Ending { stop: why, property: .Some(net.properties[p].name.clone()), at_cycle: cycle }
+            }
+            state.advance(c, frame)
+            cycle += 1
+        }
+    }
+    Ending { stop: .Done, property: .None, at_cycle: cycle - 1 }
 }
 
 priv fn note_covers(net: nomi.Netlist, frame: nomi.Frame, mut covered: Vec<bool>) {
@@ -183,14 +202,14 @@ priv fn probes_of(d: nomi.json.Doc, net: nomi.Netlist, r: SimRequest, mut bad: V
 }
 
 /// Resolves the input names of every step to positions in `Circuit.inputs`.
-priv fn drives_of(d: nomi.json.Doc, c: nomi.Circuit, r: SimRequest, mut bad: Vec<Problem>) -> Vec<Vec<(u64, u64)>> {
+priv fn drives_of(d: nomi.json.Doc, c: nomi.Circuit, steps: Vec<Step>, mut bad: Vec<Problem>) -> Vec<Vec<(u64, u64)>> {
     let net = c.netlist()
     let ports: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for i in 0..c.inputs().len() { ports.insert(net.node(c.inputs()[i]).name.clone(), i) }
     let out: Vec<Vec<(u64, u64)>> = []
-    for k in 0..r.steps.len() {
+    for k in 0..steps.len() {
         let row: Vec<(u64, u64)> = []
-        for (name, n) in r.steps[k].set.list {
+        for (name, n) in steps[k].set.list {
             let place = "steps[$k].set.$name"
             let .Some(port) = ports.get_cloned(name) else {
                 let known = net.find(name) is .Some(_)

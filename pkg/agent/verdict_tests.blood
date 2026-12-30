@@ -1,0 +1,164 @@
+namespace nomi.agent
+
+priv fn held(nets: Vec<nomi.Netlist>) -> Session fails { Refused } {
+    let s = session()
+    for i in 0..nets.len() { let _ = s.load_doc("c$i", nomi.json.from_netlist(nets[i]))? }
+    s
+}
+
+priv fn broken_fifo() -> nomi.Netlist { nomi.circuits.broken_fifo_with_order_check(1, 2, .WriteEnableDropped) }
+
+priv fn ask(id: str, options: Search) -> CheckRequest { CheckRequest { id: id.clone(), options: options.clone() } }
+
+/// The verdict for one check by name.
+priv fn verdict_of(f: Findings, name: str) -> Option<Verdict> {
+    for c in f.checks {
+        if c.name == name { return .Some(c.verdict) }
+    }
+    .None
+}
+
+test "a proof, a limit, listed choices and random runs give different verdicts" {
+    let s = held([nomi.circuits.sync_fifo_with_order_check(1, 2)])?
+    let proof = s.check(ask("c0", Search {}))?
+    assert proof.found.verdict is .Proved && proof.found.states == .Some(144) && proof.found.reason is .None
+    for c in proof.found.checks { assert c.verdict is .Proved && c.held_cycles is .None }
+    let few = s.check(ask("c0", Search { engine: .Prove, max_states: 20 }))?
+    assert few.found.verdict is .Bounded && few.found.reason == .Some("max_states") && few.found.checks[0].held_cycles == .Some(2)
+    let narrow = s.check(ask("c0", Search { choices: [ChoiceList { input: "din", values: [nomi.json.Num { value: 0 }] }] }))?
+    assert narrow.found.verdict is .Bounded && narrow.found.reason == .Some("inputs_restricted")
+    let random = s.check(ask("c0", Search { max_input_bits: 1, runs: 50 }))?
+    assert random.found.verdict is .Sampled && random.found.reason == .Some("inputs_too_wide") && random.found.runs == .Some(50)
+    let none = s.check(ask("c0", Search { engine: .Prove, max_input_bits: 1 }))?
+    assert none.found.verdict is .Unknown && none.found.checks[0].verdict is .Unknown
+    assert proof.rev == s.elaborate(ElaborateRequest { id: "c0" })?.rev && proof.spec == random.spec
+}
+
+test "after a violation the other checks are not called proved, and the steps show it again" {
+    let s = held([broken_fifo()])?
+    for engine in [EngineChoice.Prove, .Fuzz] {
+        let r = s.check(ask("c0", Search { engine }))?
+        assert r.found.verdict is .Violated && verdict_of(r.found, "order_kept") == .Some(.Violated)
+        assert verdict_of(r.found, "count_in_bounds") == .Some(.Unknown)
+        let .Some(v) = r.found.violation else { fail std.NotFound {} }
+        let run = s.sim(SimRequest { id: "c0", steps: v.steps.clone() })?
+        assert run.stop is .CheckBroken && run.property == .Some(v.name.clone()) && run.at_cycle == v.cycle
+        assert v.look_at.contains("slots") && !v.look_at.contains("push") && !v.look_at.contains("order_value")
+        for (name, n) in v.reads.list {
+            let seen = s.sim(SimRequest { id: "c0", steps: v.steps.clone(), watch: [name.clone()] })?
+            assert seen.end.list[0].1 == n
+        }
+        if r.found.token is .Some(token) {
+            let again = s.check(ask("c0", Search { replay: .Some(token.clone()) }))?
+            assert again.found.violation == r.found.violation
+        }
+    }
+}
+
+test "several checks broken in one cycle are all reported" {
+    let b = nomi.Builder.new("two")
+    let x = b.input("x", 1)
+    let y = b.not(x)
+    b.output("y", y)
+    b.check("one", y)
+    b.check("two", y)
+    b.check("three", x)
+    let s = held([b.finish()])?
+    let f = s.check(ask("c0", Search {}))?.found
+    // With x at 0 only `three` fails, in the very first cycle.
+    assert [c.verdict is .Violated for c in f.checks] == [false, false, true]
+    assert f.checks[0].held_cycles is .None
+    let g = s.check(ask("c0", Search { choices: [ChoiceList { input: "x", values: [nomi.json.Num { value: 1 }] }] }))?.found
+    assert [c.verdict is .Violated for c in g.checks] == [true, true, false]
+}
+
+test "a circuit with only covers is never called proved" {
+    let b = nomi.Builder.new("covers")
+    let x = b.input("x", 1)
+    b.output("y", x)
+    b.cover("high", x)
+    let s = held([b.finish()])?
+    let f = s.check(ask("c0", Search {}))?.found
+    assert f.verdict is .Unknown && f.reason == .Some("nothing_to_check") && f.covers[0].verdict is .Reached
+}
+
+test "comparing circuits gives expected and actual, and lists ports that differ" {
+    let s = held([nomi.circuits.sync_fifo_with_order_check(1, 2), broken_fifo(), nomi.circuits.sync_fifo(1, 2), nomi.circuits.shift_fifo(1, 2)])?
+    let bad = s.equiv(EquivRequest { reference: "c0", candidate: "c1" })?
+    assert bad.found.verdict is .Violated && bad.found.message == "Violated: output dout differs in cycle 3."
+    let .Some(d) = bad.difference else { fail std.NotFound {} }
+    assert d.output == "dout" && d.expected != d.actual && d.valid.is_empty()
+    let .Some(v) = bad.found.violation else { fail std.NotFound {} }
+    let run = s.sim(SimRequest { id: "c1", steps: v.steps.clone(), watch: ["dout"] })?
+    assert run.end.list[0].1 == d.actual
+    let same = s.equiv(EquivRequest { reference: "c2", candidate: "c3" })?
+    assert same.found.verdict is .Proved && same.found.message.starts_with("Proved 4 outputs over")
+    assert (try s.equiv(EquivRequest { reference: "c0", candidate: "c2" })) is .Err(e) && e.problems[0].code == "missing_input" && e.problems[0].at == "mark"
+}
+
+test "an output that is valid at the wrong time is named as such" {
+    let nets: Vec<nomi.Netlist> = []
+    for flip in [false, true] {
+        let b = nomi.Builder.new("timed")
+        let x = b.input("x", 4)
+        let go = b.input("go", 1)
+        let stop = b.not(go)
+        b.output_when("y", x, if flip { stop } else { go })
+        nets.push(b.finish())
+    }
+    let s = held(nets)?
+    let .Some(d) = s.equiv(EquivRequest { reference: "c0", candidate: "c1" })?.difference else { fail std.NotFound {} }
+    assert d.valid == [false, true] && d.expected == d.actual
+}
+
+test "mutation finds the gap that the order check closes" {
+    let s = held([nomi.circuits.sync_fifo(1, 4), nomi.circuits.sync_fifo_with_order_check(1, 2), broken_fifo()])?
+    let loose = s.mutate(MutateRequest { id: "c0" })?
+    assert loose.possible == 25 && loose.tried == 25 && loose.caught == 23 && loose.missed == 2
+    assert loose.mutants.len() == 2 && loose.mutants[0].outcome is .Missed && loose.mutants[0].output == .Some("dout")
+    let tight = s.mutate(MutateRequest { id: "c1", full: true, limit: 5 })?
+    assert tight.missed == 0 && tight.undecided == 0 && tight.mutants.len() == 5 && tight.more == .Some(20)
+    let broken = s.mutate(MutateRequest { id: "c2" })?
+    assert broken.baseline is .Violated && broken.tried == 0
+}
+
+test "emit writes Verilog, a numbered waveform, a VCD file and memory words" {
+    let s = held([nomi.circuits.sync_fifo(1, 2)])?
+    let steps: Vec<Step> = [Step { set: Values { list: [("push", nomi.json.Num { value: 1 })] }, cycles: 20 }]
+    assert s.emit(EmitRequest { id: "c0", format: .Verilog })?.text.contains("module sync_fifo")
+    assert s.emit(EmitRequest { id: "c0", format: .Hex })?.text == "0\n0\n"
+    let vcd = s.emit(EmitRequest { id: "c0", format: .Vcd, steps: steps.clone() })?.text
+    assert vcd.contains("#20\n")
+    let wave = s.emit(EmitRequest { id: "c0", format: .Wave, steps: steps.clone(), signals: ["push", "count"], last: 3, ascii: true })?.text
+    assert wave == "cycle   17  18  19\npush    ############\ncount   2   2   2\n"
+    let bad = EmitRequest { id: "c0", format: .Wave, steps: steps.clone(), signals: ["cuont"] }
+    assert (try s.emit(bad)) is .Err(e) && e.problems[0].code == "unknown_signal"
+}
+
+test "long runs keep cycle numbers apart" {
+    let s = held([nomi.circuits.sync_fifo(1, 2)])?
+    let steps: Vec<Step> = [Step { cycles: 1000 }]
+    let wave = s.emit(EmitRequest { id: "c0", format: .Wave, steps: move steps, signals: ["count"], last: 4 })?.text
+    assert wave.lines()[0] == "cycle   996 997 998 999"
+}
+
+test "requests that go over a limit or do not fit are refused, not answered" {
+    let s = held([nomi.circuits.sync_fifo(1, 2)])?
+    let requests: Vec<(Search, str)> = [
+        (Search { max_states: 1 << 40 }, "over_limit"),
+        (Search { max_input_bits: 24 }, "over_limit"),
+        (Search { runs: 1 << 60, cycles: 1000 }, "over_limit"),
+        (Search { choices: [ChoiceList { input: "nothing", values: [nomi.json.Num { value: 0 }] }] }, "bad_request"),
+        (Search { replay: .Some("bt1_nonsense") }, "bad_request"),
+    ]
+    for (o, code) in requests { assert (try s.check(ask("c0", o))) is .Err(e) && e.problems[0].code == code }
+    let draft = held([])?
+    let _ = draft.load(LoadRequest { id: "d", circuit: body(r#"{"name":"d","signals":[{"name":"a","width":1,"op":"not","a":"a"}]}"#)? })?
+    assert (try draft.check(ask("d", Search {}))) is .Err(e) && [p.code.clone() for p in e.problems] == ["not_ready", "comb_loop"]
+}
+
+test "show explains a memory" {
+    let s = held([broken_fifo()])?
+    let r = s.show(ShowRequest { id: "c0", signal: .Some("slots") })?
+    assert r.memories[0].write is .Some(w) && w.en == "bug_always" && r.used_by[0].name == "head" && r.inputs.is_empty()
+}

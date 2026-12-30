@@ -6,7 +6,7 @@ namespace nomi.agent
 @std.Json(deny_unknown_fields)
 pub struct ShowRequest {
     pub id: str
-    /// Shows this signal and what reads it, instead of the whole circuit.
+    /// Shows this signal or memory and what reads it, instead of the whole circuit.
     @std.Json(omit_empty: true)
     pub signal: Option<str> = .None
     /// Also lists the signals that can affect `signal`, looking back through this many clock edges.
@@ -34,7 +34,13 @@ pub struct OutputInfo {
 pub struct RegisterInfo { pub name: str, pub width: u64, pub reset: nomi.json.Num }
 
 @derive(Eq, std.Json, std.JsonSchema)
-pub struct MemoryInfo { pub name: str, pub width: u64, pub depth: nomi.json.Num }
+pub struct MemoryInfo {
+    pub name: str
+    pub width: u64
+    pub depth: nomi.json.Num
+    @std.Json(omit_empty: true)
+    pub write: Option<nomi.json.WritePort> = .None
+}
 
 /// A place that reads a signal: a signal, memory, output or property, and its field.
 @derive(Eq, std.Json, std.JsonSchema)
@@ -79,7 +85,16 @@ pub fn Session.show(s: Session, r: ShowRequest) -> ShowReply fails { Refused } {
     let h = find(s, r.id)?
     let out = ShowReply { id: r.id.clone(), rev: h.rev.clone(), spec: h.spec_hash.clone(), ready: h.circuit is .Some(_) }
     let dropped: u64 = 0
-    if r.signal is .Some(name) {
+    let memory: Option<u64> = .None
+    if r.signal is .Some(name) { memory = h.doc.memories.find_index({ m => m.name == name }) }
+    if memory is .Some(i) {
+        let m = h.doc.memories[i].clone()
+        out.memories = [MemoryInfo { name: m.name.clone(), width: m.width, depth: m.depth, write: m.write.clone() }]
+        for x in h.doc.signals {
+            if x.mem == .Some(m.name.clone()) { out.used_by.push(Use { name: x.name.clone(), field: "mem" }) }
+        }
+        if r.cone is .Some(_) { fail bad_request(m.name, "Only a signal has a cone.") }
+    } else if r.signal is .Some(name) {
         let at: Option<u64> = .None
         for i in 0..h.doc.signals.len() {
             if h.doc.signals[i].name == name {
@@ -129,7 +144,7 @@ priv fn overview(d: nomi.json.Doc, mut out: ShowReply) {
         let width: u64 = widths.get_cloned(o.signal) ?? 0
         out.outputs.push(OutputInfo { name: o.name.clone(), width, signal: o.signal.clone(), valid_when: o.valid_when.clone() })
     }
-    for m in d.memories { out.memories.push(MemoryInfo { name: m.name.clone(), width: m.width, depth: m.depth }) }
+    for m in d.memories { out.memories.push(MemoryInfo { name: m.name.clone(), width: m.width, depth: m.depth, write: m.write.clone() }) }
     out.properties = d.properties.clone()
 }
 

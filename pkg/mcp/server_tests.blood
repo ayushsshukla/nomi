@@ -74,3 +74,42 @@ test "the tools and the guide are listed and readable" {
         assert lines[4].contains("error") && lines[5].contains("error")
     }
 }
+
+test "an agent repairs a broken FIFO, proves it, and cannot weaken its check" {
+    let net = nomi.circuits.broken_fifo_with_order_check(1, 2, .WriteEnableDropped)
+    net.name = "broken_fifo"
+    let first = "da5d1db4e30b"
+    let second = "c64931b4004a"
+    provide { std.sys.Stdio.Capture } {
+        let lines = talk([
+            call("load", "{\"id\":\"fifo\",\"circuit\":${nomi.json.encode(net)}}"),
+            call("check", r#"{"id":"fifo"}"#),
+            call("show", r#"{"id":"fifo","signal":"slots"}"#),
+            call("patch", "{\"id\":\"fifo\",\"base_rev\":\"$first\",\"edits\":[{\"edit\":\"rewire\",\"name\":\"slots\",\"field\":\"en\",\"to\":\"do_push\"}]}"),
+            call("check", r#"{"id":"fifo"}"#),
+            call("patch", "{\"id\":\"fifo\",\"base_rev\":\"$second\",\"edits\":[{\"edit\":\"rewire\",\"name\":\"_70\",\"field\":\"b\",\"to\":\"_69\"}]}"),
+            call("check", r#"{"id":"fifo"}"#),
+        ])?
+        let bad = result(lines[2])?
+        assert bad.get("verdict")?.as_str() == .Some("violated") && bad.get("rev")?.as_str() == .Some(first.clone())
+        assert bad.get("violation")?.get("look_at")?.encode().contains("slots")
+        let good = result(lines[5])?
+        assert good.get("verdict")?.as_str() == .Some("proved") && good.get("rev")?.as_str() == .Some(second.clone())
+        assert good.get("spec")? == bad.get("spec")?
+        let refused = result(lines[6])?
+        assert refused.get("problems")?.at(0)?.get("code")?.as_str() == .Some("spec_locked")
+        // The refusal changed nothing.
+        assert lines[7].replace("\"id\":7", "\"id\":5") == lines[5]
+
+        // The guide shows this very conversation: its answers, in order, up to each `...`.
+        let answers = std.text.join([result(l)?.encode() for l in lines[1..7]], "\n")
+        let example = nomi.agent.GUIDE.split("## Example")[1].split("## Command line")[0].clone()
+        let blocks = example.split("```json\n")
+        assert blocks.len() == 7
+        for i in 1..blocks.len() {
+            for line in blocks[i].split("```")[0].lines() {
+                if line != "..." { assert answers.contains(line) }
+            }
+        }
+    }
+}
