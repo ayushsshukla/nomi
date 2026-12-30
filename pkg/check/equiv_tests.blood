@@ -1,0 +1,112 @@
+namespace nomi.check
+
+test "two different queues behave the same" {
+    // Their input ports are declared in different orders, and `dout` differs while not valid.
+    let shift = nomi.elaborate(shift_fifo(true))?
+    let ring = nomi.elaborate(ring_fifo(false))?
+    let r = equiv(shift, ring)?
+    assert r.is_proved()
+    assert r.engine == .Prove
+    assert r.checks == 3
+    assert equiv(ring, shift)?.is_proved()
+}
+
+test "a queue that shows the wrong word is told apart" {
+    let shift = nomi.elaborate(shift_fifo(true))?
+    let stale = nomi.elaborate(ring_fifo(true))?
+    let r = equiv(shift, stale)?
+    // One push of a 1, and then the wrong word shows.
+    assert r.verdict == .Violated { property: "dout", cycle: 1, inputs: [[1, 1, 0], [0, 0, 0]] }
+}
+
+test "outputs that differ while not valid are only equal with valid_when" {
+    let shift = shift_fifo(true)
+    let ring = ring_fifo(false)
+    for i in 0..3 {
+        shift.outputs[i].valid_when = .None
+        ring.outputs[i].valid_when = .None
+    }
+    let r = equiv(nomi.elaborate(move shift)?, nomi.elaborate(move ring)?)?
+    assert r.verdict is .Violated { property: "dout", .. }
+}
+
+test "the assumptions of the reference limit the comparison" {
+    // Without its guard the shifting queue is only right when nobody pushes into a full one.
+    let loose = shift_fifo(false)
+    let tight = ring_fifo(false)
+    let a = nomi.elaborate(ring_fifo(false))?
+    assert equiv(a, nomi.elaborate(loose.clone())?)?.verdict is .Violated { cycle: 3, .. }
+    let .Some(ready) = tight.find("push") else { fail std.NotFound {} }
+    let .Some(open) = output_at(tight, "ready") else { fail std.NotFound {} }
+    let no_push = push_node(mut tight, "", 1, .Unary { op: .Not, a: ready })
+    let fine = push_node(mut tight, "", 1, .Binary { op: .Or, a: no_push, b: tight.outputs[open].node })
+    tight.properties.push(nomi.Property { name: "no_overflow", kind: .Assume, cond: fine })
+    assert equiv(nomi.elaborate(move tight)?, nomi.elaborate(move loose)?)?.is_proved()
+}
+
+test "ports that differ are all listed" {
+    let b = nomi.Builder.new("left")
+    let x = b.input("x", 4)
+    let y = b.input("y", 1)
+    b.output("same", x)
+    b.output("wide", x)
+    b.output("gone", y)
+    b.output_when("timed", x, y)
+    let left = nomi.elaborate(b.finish())?
+    let d = nomi.Builder.new("right")
+    let x2 = d.input("x", 5)
+    let z = d.input("z", 1)
+    let low = d.slice(x2, 3, 0)
+    d.output("same", low)
+    d.output("wide", x2)
+    d.output("more", z)
+    d.output("timed", low)
+    let right = nomi.elaborate(d.finish())?
+    let r = try miter(left, right)
+    let .Err(e) = r else { fail std.NotFound {} }
+    assert e.list == [
+        PortDiff { code: .InputWidth, port: "x", expected: 4, actual: 5 }
+        PortDiff { code: .MissingInput, port: "y", expected: 1, actual: 0 }
+        PortDiff { code: .ExtraInput, port: "z", expected: 0, actual: 1 }
+        PortDiff { code: .OutputWidth, port: "wide", expected: 4, actual: 5 }
+        PortDiff { code: .MissingOutput, port: "gone", expected: 1, actual: 0 }
+        PortDiff { code: .OutputValidity, port: "timed", expected: 1, actual: 0 }
+        PortDiff { code: .ExtraOutput, port: "more", expected: 0, actual: 1 }
+    ]
+}
+
+/// `x + y` in 32 bits, or `x - (0 - y)`, or with a fault at one value of `x`.
+priv fn adder(kind: u64) -> nomi.Netlist {
+    let b = nomi.Builder.new("adder")
+    let x = b.input("x", 32)
+    let y = b.input("y", 32)
+    let minus = b.neg(y)
+    let sum = if kind == 0 { b.add(x, y) } else { b.sub(x, minus) }
+    if kind == 2 {
+        let odd = b.eq_lit(x, 0xffff_ffff)
+        sum = b.mux(odd, x, sum)
+    }
+    b.output("sum", sum)
+    b.finish()
+}
+
+test "wide inputs fall back to random runs" {
+    let a = nomi.elaborate(adder(0))?
+    let opts = Options { runs: 50, cycles: 20 }
+    let same = equiv(a, nomi.elaborate(adder(1))?, opts)?
+    assert same.verdict is .Sampled { runs: 50, .. }
+    assert same.engine == .Fuzz
+    let bad = equiv(a, nomi.elaborate(adder(2))?, opts)?
+    assert bad.verdict == .Violated { property: "sum", cycle: 0, inputs: [[0xffff_ffff, 1]] }
+    assert bad.token.is_some()
+}
+
+test "a search that stopped early is backed up by random runs" {
+    let c = nomi.elaborate(counter(4, 12, 9))?
+    let r = run(c, Options { max_depth: .Some(2) })
+    assert r.engine == .Fuzz
+    assert r.verdict is .Violated { cycle: 10, .. }
+    let fine = run(nomi.elaborate(counter(4, 12, 12))?, Options { max_depth: .Some(2), runs: 5 })
+    assert fine.engine == .Prove
+    assert fine.verdict is .Bounded { depth: 3, .. }
+}

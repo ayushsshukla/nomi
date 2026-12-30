@@ -1,0 +1,217 @@
+/// Compares two circuits that should do the same thing.
+namespace nomi.check
+
+/// How the ports of two circuits differ. Its `text()` appears in JSON and never changes meaning.
+@derive(Copy, Eq, Show)
+pub enum DiffCode {
+    MissingInput
+    ExtraInput
+    InputWidth
+    MissingOutput
+    ExtraOutput
+    OutputWidth
+    /// Only one of the two says when the output is valid. 1 means that it does.
+    OutputValidity
+}
+
+pub fn DiffCode.text(c: DiffCode) -> str {
+    match c {
+        .MissingInput => "missing_input"
+        .ExtraInput => "extra_input"
+        .InputWidth => "input_width"
+        .MissingOutput => "missing_output"
+        .ExtraOutput => "extra_output"
+        .OutputWidth => "output_width"
+        .OutputValidity => "output_validity"
+    }
+}
+
+/// One difference. `expected` comes from the reference and `actual` from the candidate.
+/// They are widths, except for `OutputValidity`, and 0 means that there is no such port.
+@derive(Eq, Show)
+pub struct PortDiff {
+    pub code: DiffCode
+    pub port: str
+    pub expected: u64
+    pub actual: u64
+}
+
+/// Two circuits cannot be compared because their ports differ. All differences are listed.
+pub struct PortsDiffer { pub list: Vec<PortDiff> }
+
+/// Joins two circuits into one that checks whether they agree in every cycle.
+///
+/// Both get the same inputs, in the order of `reference`. There is one `Check` per output, with
+/// the output's name. Where an output has `valid_when`, that signal must agree and the values
+/// must agree while it is 1. The assumptions of `reference` are kept. All other properties are
+/// left out. Signals are named `ref.` or `new.` and then their own name.
+pub fn miter(reference: nomi.Circuit, candidate: nomi.Circuit) -> nomi.Netlist fails { PortsDiffer } {
+    let old = reference.netlist()
+    let new = candidate.netlist()
+    let list = port_diffs(reference, candidate)
+    if !list.is_empty() { fail PortsDiffer { list: move list } }
+
+    let out = nomi.Netlist { name: "${old.name}_vs_${new.name}", nodes: [], mems: [], outputs: [], properties: [] }
+    let shared: Map<str, nomi.NodeId> = Map.new()
+    for id in reference.inputs() {
+        let n = old.node(id)
+        let at = push_node(mut out, n.name, n.width, .Input)
+        shared.insert(n.name.clone(), at)
+    }
+    let from_old = copy_into(mut out, old, "ref.", shared)
+    let from_new = copy_into(mut out, new, "new.", shared)
+
+    for o in old.outputs {
+        let .Some(k) = output_at(new, o.name) else { continue }
+        let p = new.outputs[k]
+        let x = moved(from_old, o.node)
+        let y = moved(from_new, p.node)
+        out.outputs.push(nomi.Output { name: "ref.${o.name}", node: x, valid_when: .None })
+        out.outputs.push(nomi.Output { name: "new.${o.name}", node: y, valid_when: .None })
+        let same = push_node(mut out, "", 1, .Binary { op: .Eq, a: x, b: y })
+        if o.valid_when is .Some(ov) && p.valid_when is .Some(pv) {
+            let vx = moved(from_old, ov)
+            let vy = moved(from_new, pv)
+            let idle = push_node(mut out, "", 1, .Unary { op: .Not, a: vx })
+            let fine = push_node(mut out, "", 1, .Binary { op: .Or, a: idle, b: same })
+            let agree = push_node(mut out, "", 1, .Binary { op: .Eq, a: vx, b: vy })
+            same = push_node(mut out, "", 1, .Binary { op: .And, a: agree, b: fine })
+        }
+        out.properties.push(nomi.Property { name: o.name.clone(), kind: .Check, cond: same })
+    }
+    for p in old.properties {
+        if !(p.kind is .Assume) { continue }
+        out.properties.push(nomi.Property { name: "ref.${p.name}", kind: .Assume, cond: moved(from_old, p.cond) })
+    }
+    out
+}
+
+/// Whether `candidate` gives the same outputs as `reference` in every cycle, for all inputs that
+/// the assumptions of `reference` allow. A violation's inputs are in the order of `reference`,
+/// and its property is the output that differs.
+///
+/// Runs `prove`, and `fuzz` as well when that could not cover everything. `Report.engine` says
+/// which one the verdict is from.
+pub fn equiv(reference: nomi.Circuit, candidate: nomi.Circuit, opts: Options = Options {}) -> Report fails { PortsDiffer, nomi.Faults } {
+    run(nomi.elaborate(miter(reference, candidate)?)?, opts)
+}
+
+/// Runs `prove`, and then `fuzz` when the circuit is too large to cover.
+///
+/// After a search that stopped at a limit, `fuzz` replaces its verdict only with a violation.
+pub fn run(c: nomi.Circuit, opts: Options = Options {}) -> Report {
+    let r = prove(c, opts)
+    match r.verdict {
+        .Unknown(.InputsTooWide { .. }) => fuzz(c, opts)
+        .Bounded { reason, .. } if reason != .InputsRestricted => {
+            let f = fuzz(c, opts)
+            if f.verdict is .Violated { .. } { f } else { r }
+        }
+        _ => r
+    }
+}
+
+priv fn output_at(n: nomi.Netlist, name: str) -> Option<u64> { n.outputs.find_index({ o => o.name == name }) }
+
+priv fn input_width(c: nomi.Circuit, name: str) -> Option<u64> {
+    for id in c.inputs() {
+        if c.netlist().node(id).name == name { return .Some(c.netlist().node(id).width.to_u64()) }
+    }
+    .None
+}
+
+priv fn port_diffs(reference: nomi.Circuit, candidate: nomi.Circuit) -> Vec<PortDiff> {
+    let old = reference.netlist()
+    let new = candidate.netlist()
+    let list: Vec<PortDiff> = []
+    for id in reference.inputs() {
+        let port = old.node(id).name.clone()
+        let expected = old.node(id).width.to_u64()
+        let actual = input_width(candidate, port) ?? 0
+        if actual == expected { continue }
+        let code: DiffCode = if actual == 0 { .MissingInput } else { .InputWidth }
+        list.push(PortDiff { code, port: move port, expected, actual })
+    }
+    for id in candidate.inputs() {
+        let port = new.node(id).name.clone()
+        if input_width(reference, port).is_some() { continue }
+        list.push(PortDiff { code: .ExtraInput, port: move port, expected: 0, actual: new.node(id).width.to_u64() })
+    }
+    for o in old.outputs {
+        let port = o.name.clone()
+        let expected = old.node(o.node).width.to_u64()
+        let .Some(k) = output_at(new, port) else {
+            list.push(PortDiff { code: .MissingOutput, port: move port, expected, actual: 0 })
+            continue
+        }
+        let actual = new.node(new.outputs[k].node).width.to_u64()
+        if actual != expected { list.push(PortDiff { code: .OutputWidth, port: port.clone(), expected, actual }) }
+        let timed: u64 = if o.valid_when.is_some() { 1 } else { 0 }
+        let timed_new: u64 = if new.outputs[k].valid_when.is_some() { 1 } else { 0 }
+        if timed != timed_new {
+            list.push(PortDiff { code: .OutputValidity, port: move port, expected: timed, actual: timed_new })
+        }
+    }
+    for o in new.outputs {
+        if output_at(old, o.name).is_some() { continue }
+        list.push(PortDiff { code: .ExtraOutput, port: o.name.clone(), expected: 0, actual: new.node(o.node).width.to_u64() })
+    }
+    list
+}
+
+priv fn push_node(mut n: nomi.Netlist, name: str, width: nomi.Width, op: nomi.Op) -> nomi.NodeId {
+    let id = nomi.NodeId { index: n.nodes.len().to_u32() }
+    let named = if name.is_empty() { "_${id.index}" } else { name.clone() }
+    n.nodes.push(nomi.Node { name: named, width, op })
+    id
+}
+
+/// The new id of `id`, where `map` holds the new ids of a whole netlist in order.
+priv fn moved(map: Vec<nomi.NodeId>, id: nomi.NodeId) -> nomi.NodeId { map[id.index.to_u64()] }
+
+/// Adds the nodes and memories of `from` to `out` and gives back the new id of every node.
+/// Inputs are not added. They become the node of the same name in `shared`.
+priv fn copy_into(mut out: nomi.Netlist, from: nomi.Netlist, prefix: str, shared: Map<str, nomi.NodeId>) -> Vec<nomi.NodeId> {
+    let map: Vec<nomi.NodeId> = []
+    let next = out.nodes.len().to_u32()
+    for n in from.nodes {
+        if n.op is .Input && shared.lookup(n.name) is .Some(id) {
+            map.push(id)
+        } else {
+            map.push(nomi.NodeId { index: next })
+            next += 1
+        }
+    }
+    let first_mem = out.mems.len().to_u32()
+    for n in from.nodes {
+        if n.op is .Input { continue }
+        let _ = push_node(mut out, "$prefix${n.name}", n.width, moved_op(n.op, map, first_mem))
+    }
+    for m in from.mems {
+        let write: Option<nomi.Write> = if m.write is .Some(w) {
+            .Some(nomi.Write { en: moved(map, w.en), addr: moved(map, w.addr), data: moved(map, w.data) })
+        } else { .None }
+        out.mems.push(nomi.Mem { name: "$prefix${m.name}", width: m.width, depth: m.depth, init: m.init.clone(), write })
+    }
+    map
+}
+
+priv fn moved_op(op: nomi.Op, map: Vec<nomi.NodeId>, first_mem: u32) -> nomi.Op {
+    match op {
+        .Input => .Input
+        .Const { value } => .Const { value }
+        .Reg { reset, next, en } => {
+            let next2: Option<nomi.NodeId> = if next is .Some(d) { .Some(moved(map, d)) } else { .None }
+            let en2: Option<nomi.NodeId> = if en is .Some(e) { .Some(moved(map, e)) } else { .None }
+            .Reg { reset, next: next2, en: en2 }
+        }
+        .Read { mem, addr } => .Read { mem: nomi.MemId { index: mem.index + first_mem }, addr: moved(map, addr) }
+        .Unary { op: u, a } => .Unary { op: u, a: moved(map, a) }
+        .Binary { op: b, a, b: c } => .Binary { op: b, a: moved(map, a), b: moved(map, c) }
+        .Slice { a, hi, lo } => .Slice { a: moved(map, a), hi, lo }
+        .Concat { hi, lo } => .Concat { hi: moved(map, hi), lo: moved(map, lo) }
+        .Mux { sel, yes, no } => .Mux { sel: moved(map, sel), yes: moved(map, yes), no: moved(map, no) }
+        .Zext { a } => .Zext { a: moved(map, a) }
+        .Sext { a } => .Sext { a: moved(map, a) }
+    }
+}
