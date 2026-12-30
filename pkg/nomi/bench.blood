@@ -1,0 +1,64 @@
+/// Speed checks for the simulator. Run them with `blood bench -k bench_sim`.
+namespace nomi.bench
+
+/// A chain of `lanes` mixing stages, each a 32-bit register fed by about eleven nodes,
+/// plus one memory that is written every cycle. It stands in for a small processor.
+priv fn mixer(lanes: u64) -> nomi.Netlist {
+    let b = nomi.Builder.new("mixer")
+    let seed = b.input("seed", 32)
+    let step = b.lit(0x9e37_79b9, 32)
+    let five = b.lit(5, 5)
+    let bank = b.mem("bank", 32, 64)
+    let last = seed
+    for i in 0..lanes {
+        let r = b.reg("lane$i", 32, i)
+        let sum = b.add(r, last)
+        let left = b.shl(sum, five)
+        let right = b.shru(sum, five)
+        let both = b.xor(left, right)
+        let more = b.add(both, step)
+        let low = b.slice(more, 15, 0)
+        let high = b.slice(more, 31, 16)
+        let turned = b.concat(low, high)
+        let less = b.lts(turned, r)
+        let next = b.mux(less, turned, more)
+        b.drive(r, next)
+        last = r
+    }
+    let at = b.slice(last, 5, 0)
+    let on = b.lit(1, 1)
+    let word = b.read(bank, at)
+    b.write(bank, on, at, last)
+    b.output("word", word)
+    b.finish()
+}
+
+/// Runs one cycle per step and gives back a value that depends on all of them.
+priv fn run(mut bencher: std.perf.Bencher, lanes: u64) -> u64 {
+    let r = try nomi.elaborate(mixer(lanes))
+    let .Ok(c) = move r else { return 0 }
+    let state = nomi.State.reset(c)
+    let frame = nomi.Frame.new(c)
+    let inputs: Vec<u64> = [7]
+    while bencher.step() {
+        nomi.evaluate(c, state, inputs, mut frame)
+        state.advance(c, frame)
+    }
+    state.regs[0]
+}
+
+/// One cycle of a design with about 100 nodes.
+pub fn bench_sim_100_nodes(mut b: std.perf.Bencher) -> u64 { run(mut b, 9) }
+
+/// One cycle of a design with about 1000 nodes.
+pub fn bench_sim_1000_nodes(mut b: std.perf.Bencher) -> u64 { run(mut b, 90) }
+
+/// Checking and ordering a design with about 11000 nodes.
+pub fn bench_elaborate_11000_nodes(mut b: std.perf.Bencher) -> u64 {
+    let found: u64 = 0
+    while b.step() {
+        let r = try nomi.elaborate(mixer(1000))
+        if r is .Ok(c) { found += c.order().len() }
+    }
+    found
+}
