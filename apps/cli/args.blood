@@ -1,0 +1,69 @@
+/// The commands and their options.
+namespace nomi_cli
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Show a circuit's ports, state and properties, or one signal")
+    Show(ShowArgs)
+    @cli.Command(help: "Run a circuit from reset and list what changes")
+    Sim(SimArgs)
+    @cli.Command(help: "Serve the operations to an agent over MCP")
+    Mcp
+    @cli.Command(help: "Print the guide for agents")
+    Guide
+}
+
+@derive(cli.Command)
+pub struct ShowArgs {
+    @cli.Command(positional: true, help: "Circuit as JSON, or - for standard input")
+    pub file: str
+    @cli.Command(positional: true, help: "Show only this signal and what reads it")
+    pub signal: Option<str>
+    @cli.Command(help: "Also list the signals that can affect it, this many clock edges back")
+    pub cone: Option<u64>
+    @cli.Command(help: "The most entries in one list", default: "50")
+    pub limit: u64
+    @cli.Command(help: "Print the answer as JSON, the same as the MCP tool")
+    pub json: bool
+    @cli.Command(help: "Use only ASCII characters")
+    pub ascii: bool
+}
+
+@derive(cli.Command)
+pub struct SimArgs {
+    @cli.Command(positional: true, help: "Circuit as JSON, or - for standard input")
+    pub file: str
+    @cli.Command(positional: true, help: "Inputs and how many cycles to hold them, such as en=1,d=0x2a:5")
+    pub steps: Vec<str>
+    @cli.Command(short: "w", help: "Signal to list, may be repeated. Inputs, registers and outputs by default")
+    pub watch: Vec<str>
+    @cli.Command(help: "List every signal")
+    pub full: bool
+    @cli.Command(help: "The most cycles to list", default: "50")
+    pub limit: u64
+    @cli.Command(help: "Print the answer as JSON, the same as the MCP tool")
+    pub json: bool
+    @cli.Command(help: "Use only ASCII characters")
+    pub ascii: bool
+}
+
+/// Text on the command line that is not a step.
+pub struct BadStep { pub text: str }
+
+/// Reads `en=1,d=0x2a:5`: values to set, then the number of cycles. Either part may be left out.
+pub fn parse_step(text: str) -> nomi.agent.Step fails { BadStep } {
+    let step = nomi.agent.Step {}
+    let sets = text.clone()
+    if (try text.split_once(":")).ok() is .Some(p) {
+        let .Some(n) = nomi.json.parse_num(p.after) else { fail BadStep { text: text.clone() } }
+        step.cycles = n
+        sets = p.before.clone()
+    }
+    if sets.is_empty() { return step }
+    for one in sets.split(",") {
+        let .Some(p) = (try one.split_once("=")).ok() else { fail BadStep { text: text.clone() } }
+        let .Some(v) = nomi.json.parse_num(p.after) else { fail BadStep { text: text.clone() } }
+        step.set.list.push((p.before.clone(), nomi.json.Num { value: v }))
+    }
+    step
+}

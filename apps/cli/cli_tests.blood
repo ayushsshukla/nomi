@@ -1,0 +1,82 @@
+namespace nomi_cli
+
+priv const DECADE: str = r#"{"name":"decade","signals":[
+    {"name":"en","width":1,"op":"input"},
+    {"name":"count","width":4,"op":"reg","next":"plus","en":"en"},
+    {"name":"one","width":4,"op":"const","value":1},
+    {"name":"plus","width":4,"op":"add","a":"count","b":"one"},
+    {"name":"limit","width":4,"op":"const","value":10},
+    {"name":"ok","width":1,"op":"ltu","a":"count","b":"limit"}],
+    "outputs":[{"name":"q","signal":"count"}],
+    "properties":[{"name":"below_ten","kind":"check","signal":"ok"}]}"#
+
+/// What one command prints and its exit code, with `text` in the file `c.json`.
+priv fn try_run(args: Vec<str>, text: str, tty: bool, no_color: bool) -> (u8, str) fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.write_text("c.json", text)?
+        std.sys.Stdio.Capture.feed_text(text)
+        std.sys.Stdio.Capture.set_tty(tty)
+        if no_color { std.sys.Env.TestControl.set("NO_COLOR", "1") }
+        let code = run(args)
+        (code, std.sys.Stdio.Capture.stdout_text()?)
+    }
+}
+
+test "exit codes tell a broken check, a mistake and a missing answer apart" {
+    let cases: Vec<(str, u8)> = [
+        ("show c.json", 0), ("sim c.json en=1:5", 0), ("sim c.json en=1:20", 1), ("sim - en=1:20 --json", 1),
+        ("sim c.json en=1:200000", 1), ("sim c.json en=0:200000", 3),
+        ("sim c.json en=2", 2), ("sim c.json en", 2), ("show none.json", 2), ("show c.json nothing", 2), ("sim", 2), ("nothing", 2),
+        ("guide", 0), ("--help", 0), ("sim --help", 0),
+    ]
+    for (line, want) in cases {
+        let (code, _) = try_run(line.split(" "), DECADE, false, false)?
+        std.test.assert_eq(line, code, want)
+    }
+    let (code, _) = try_run(["show", "c.json"], DECADE.replace(r#""name":"ok","width":1"#, r#""name":"ok","width":2"#), false, false)?
+    assert code == 2
+}
+
+test "colour and the flea are for terminals only" {
+    let (_, piped) = try_run(["--help"], "", false, false)?
+    let (_, seen) = try_run(["--help"], "", true, false)?
+    let (_, plain) = try_run(["--help"], "", true, true)?
+    let (_, ascii) = try_run(["--help", "--ascii"], "", true, false)?
+    let (_, json) = try_run(["sim", "c.json", "--json"], DECADE, true, false)?
+    assert seen.contains("▟█▌█▌██▙") && seen.contains("\u{1b}[31m")
+    for text in [piped, plain, json] { assert !text.contains("\u{1b}") && !text.contains("█") }
+    assert !ascii.contains("█")
+}
+
+test "--json prints one line with the operation's own answer, also for a refusal" {
+    let (_, good) = try_run(["sim", "c.json", "en=1:20", "--json"], DECADE, true, false)?
+    let r = std.json.decode<nomi.agent.SimReply>(good)?
+    assert r.stop is .CheckBroken && r.at_cycle == 10 && r.checks == 1
+    let (_, bad) = try_run(["show", "c.json", "--json"], "{", true, false)?
+    assert std.json.decode<nomi.agent.Refused>(bad)?.problems[0].code == "bad_json"
+}
+
+test "a violation reads well" {
+    let (_, text) = try_run(["sim", "c.json", "en=1:20", "--ascii", "--watch", "q"], DECADE, false, false)?
+    assert text.contains("  10  q=10\n") && text.contains("  x violated  below_ten  in cycle 10\n")
+    for c in text.chars() {
+        let u: u32 = c
+        assert u < 128
+    }
+}
+
+test "names from a file cannot control the terminal" {
+    let (_, text) = try_run(["show", "c.json"], DECADE.replace("\"name\":\"decade\"", "\"name\":\"\\u001b[31mred\""), false, false)?
+    assert text.contains("?[31mred") && !text.contains("\u{1b}")
+}
+
+test "steps read as assignments and a cycle count" {
+    let s = parse_step("en=1,d=0x2a:5")?
+    assert s.cycles == 5 && s.set.list.len() == 2 && s.set.list[1].1.value == 42
+    assert parse_step(":7")?.cycles == 7 && parse_step("en=1")?.cycles == 1
+    for text in ["en", "en=", "en=1:", "en=x:2", "en=1,,d=2"] { assert (try parse_step(text)).is_err() }
+}
+
+test "the printed guide is docs/guide.md" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("docs/guide.md")? == nomi.agent.GUIDE }
+}

@@ -1,0 +1,147 @@
+/// The `nomi` command: the agent operations for people and scripts.
+namespace nomi_cli
+
+const VERSION: str = "0.1.0"
+
+/// Nothing is wrong with what was asked for.
+pub const EXIT_OK: u8 = 0
+/// A check is broken.
+pub const EXIT_VIOLATED: u8 = 1
+/// The command, the file or the circuit has mistakes.
+pub const EXIT_INVALID: u8 = 2
+/// There is no answer either way.
+pub const EXIT_INCONCLUSIVE: u8 = 3
+
+/// The first page of help.
+pub fn help_text(s: Style) -> str {
+    let out = s.flea()
+    out.push("\n  ${s.paint(.Bold, "nomi")}  Hardware you can prove, written in Blood.\n\n")
+    let rows: Vec<(str, str)> = [
+        ("show FILE [SIGNAL]", "Ports, state and properties, or one signal"),
+        ("sim FILE [STEP...]", "Run from reset, such as: nomi sim fifo.json push=1,d=7:3"),
+        ("mcp", "Serve these operations to an agent"),
+        ("guide", "Print the guide for agents"),
+    ]
+    for (left, right) in rows { out.push("  ${pad(left, 20)} ${s.paint(.Dim, right)}\n") }
+    out.push("\n  ${s.paint(.Dim, "A FILE is a circuit as JSON, or - for standard input. --json prints JSON.")}\n")
+    out.push("  ${s.paint(.Dim, "Exit codes: 0 fine, 1 a check is broken, 2 invalid, 3 no answer.")}\n")
+    out.push("  ${s.paint(.Dim, "nomi COMMAND --help lists the options.")}\n\n")
+    out
+}
+
+/// Colours only for a person at a terminal who has not turned them off.
+priv fn style_for(json: bool, ascii: bool) -> Style needs { std.sys.Env, std.sys.Stdio } {
+    let off = (std.sys.Env.var("NO_COLOR") ?? "") != "" || (std.sys.Env.var("TERM") ?? "") == "dumb"
+    Style { color: !json && !off && std.sys.Stdio.is_tty(1), ascii }
+}
+
+/// What a command ends with: the text to print and the exit code.
+priv struct Outcome { text: str, code: u8 }
+
+/// A circuit file loaded into a session of its own, under the id `circuit`.
+priv struct Opened { session: nomi.agent.Session, name: str }
+
+priv const ID: str = "circuit"
+
+/// The circuit of one command never meets another one, so its table needs no secret key.
+priv fn open(file: str) -> Opened needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let text = if file == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(file)? }
+    let doc = nomi.json.parse(text) catch { nomi.json.Mistakes { list } => fail nomi.agent.refused(list) }
+    let session = nomi.agent.Session.new(std.crypto.SipKey.from_bytes([0; 16]))
+    let name = doc.name.clone()
+    let _ = session.load_doc(ID, move doc)?
+    Opened { session: move session, name }
+}
+
+/// The options every circuit command has.
+priv struct Common { file: str, json: bool, ascii: bool }
+
+priv fn common(c: Command) -> Common {
+    match c {
+        .Show(a) => Common { file: a.file.clone(), json: a.json, ascii: a.ascii }
+        .Sim(a) => Common { file: a.file.clone(), json: a.json, ascii: a.ascii }
+        .Mcp | .Guide => Common { file: "", json: false, ascii: false }
+    }
+}
+
+priv fn refused_outcome(s: Style, json: bool, r: nomi.agent.Refused) -> Outcome {
+    Outcome { text: if json { "${r.answer().json}\n" } else { "\n${problems_text(s, r.problems, r.more)}\n" }, code: EXIT_INVALID }
+}
+
+priv fn unreadable(s: Style, o: Common, message: str) -> Outcome {
+    refused_outcome(s, o.json, nomi.agent.bad_request(o.file, message))
+}
+
+priv fn show(a: ShowArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let o = open(a.file)?
+    let r = o.session.show(nomi.agent.ShowRequest { id: ID, signal: a.signal.clone(), cone: a.cone, limit: a.limit })?
+    if a.json { return Outcome { text: "${std.json.encode(r)}\n", code: if r.ready { EXIT_OK } else { EXIT_INVALID } } }
+    let text = show_text(s, o.name, r)
+    if r.ready { return Outcome { text: "$text\n", code: EXIT_OK } }
+    let status = o.session.elaborate(nomi.agent.ElaborateRequest { id: ID })?
+    Outcome { text: "$text\n${problems_text(s, status.problems, status.more)}\n", code: EXIT_INVALID }
+}
+
+priv fn sim(a: SimArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let steps: Vec<nomi.agent.Step> = []
+    for text in a.steps {
+        steps.push(parse_step(text) catch { BadStep { .. } => fail nomi.agent.bad_request(text, "A step looks like en=1,d=0x2a:5.") })
+    }
+    if steps.is_empty() { steps.push(nomi.agent.Step {}) }
+    let o = open(a.file)?
+    let r = o.session.sim(nomi.agent.SimRequest { id: ID, steps: move steps, watch: a.watch.clone(), full: a.full, limit: a.limit })?
+    let code = match r.stop {
+        .Done => EXIT_OK
+        .CheckBroken => EXIT_VIOLATED
+        .AssumeBroken | .OverLimit => EXIT_INCONCLUSIVE
+    }
+    Outcome { text: if a.json { "${std.json.encode(r)}\n" } else { "${sim_text(s, o.name, r)}\n" }, code }
+}
+
+/// Runs the command line `args` and returns the exit code.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try {
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+            std.sys.Stdio.write_out(help_text(style_for(false, args.contains("--ascii"))))?
+            return EXIT_OK
+        }
+        let c = cli.parse_versioned<Command>("nomi", VERSION, args)?
+        let o = common(c)
+        let s = style_for(o.json, o.ascii)
+        let out = try {
+            match c {
+                .Show(a) => show(a, s)?
+                .Sim(a) => sim(a, s)?
+                .Mcp => {
+                    nomi.mcp.serve_new()?
+                    Outcome { text: "", code: EXIT_OK }
+                }
+                .Guide => Outcome { text: nomi.agent.GUIDE, code: EXIT_OK }
+            }
+        } catch {
+            nomi.agent.Refused { problems, more, rev } =>
+                refused_outcome(s, o.json, nomi.agent.Refused { problems: problems.clone(), more, rev: rev.clone() })
+            std.sys.IoError { .. } if !o.file.is_empty() => unreadable(s, o, "This file cannot be read.")
+            std.Malformed { .. } => unreadable(s, o, "This file is not UTF-8 text.")
+            _ => ?
+        }
+        if !out.text.is_empty() { std.sys.Stdio.write_out(out.text)? }
+        out.code
+    } catch {
+        cli.Usage { message, usage, code, kind } => {
+            let shown = cli.report(cli.Usage { message: message.clone(), usage: usage.clone(), code, kind })
+            if shown == 0 { EXIT_OK } else { EXIT_INVALID }
+        }
+        mcp.Error { message, .. } => stopped(message)
+        mcp.stdio.Error { message, .. } => stopped(message)
+        std.sys.IoError { .. } => stopped("cannot write the output")
+        std.os.Errno { .. } => stopped("the system gave no random key")
+    }
+}
+
+priv fn stopped(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("nomi: $message")
+    EXIT_INVALID
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } { run(std.os.args()) }

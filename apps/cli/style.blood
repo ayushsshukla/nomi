@@ -1,0 +1,72 @@
+/// Colours and symbols for terminals.
+namespace nomi_cli
+
+/// How to write for this reader. Colours are the terminal's own 16, so they follow its theme.
+@derive(Copy)
+pub struct Style { pub color: bool, pub ascii: bool }
+
+/// The parts of a line that look different.
+@derive(Copy, Eq)
+pub enum Ink { Bold, Dim, Red, Green, Yellow }
+
+/// `text` in one colour, without anything a terminal would obey.
+pub fn Style.paint(s: Style, ink: Ink, text: str) -> str {
+    let safe = clean(text)
+    if !s.color { return safe }
+    let code = match ink {
+        .Bold => "1"
+        .Dim => "2"
+        .Red => "31"
+        .Green => "32"
+        .Yellow => "33"
+    }
+    "\u{1b}[${code}m$safe\u{1b}[0m"
+}
+
+/// Names come from files, so control characters are shown as `?`.
+pub fn clean(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u < 32 || (u >= 127 && u < 160) { out.push("?") } else { out.push_char(c) }
+    }
+    out
+}
+
+/// What a status line says.
+@derive(Copy, Eq)
+pub enum Mark { Good, Bad, Partial, Unknown }
+
+/// A line such as `  ✓ proved    name  detail`.
+pub fn Style.status(s: Style, mark: Mark, word: str, name: str, detail: str) -> str {
+    let (sign, plain, ink) = match mark {
+        .Good => ("✓", "+", Ink.Green)
+        .Bad => ("✗", "x", Ink.Red)
+        .Partial => ("~", "~", Ink.Yellow)
+        .Unknown => ("?", "?", Ink.Yellow)
+    }
+    let head = "${if s.ascii { plain } else { sign }} "
+    std.text.push_pad_end(mut head, word, 9, std.text.Char(32))
+    let line = "  ${s.paint(ink, head)} ${clean(name)}"
+    if !detail.is_empty() { line.push("  ${s.paint(.Dim, detail)}") }
+    line.push("\n")
+    line
+}
+
+priv const FLEA: str = """
+    ▄▄▄▄▄
+  ▟█▌█▌██▙
+  ▜█▌█▌█◉█▌
+ ▄ ▀▀▀█▀▜▘
+▄█▄█  ▀ ▘
+"""
+
+/// The mascot, one coloured line at a time. Only for colour terminals that take more than ASCII.
+pub fn Style.flea(s: Style) -> str {
+    if !s.color || s.ascii { return "" }
+    let out = "\n"
+    for line in FLEA.lines() {
+        if !line.is_empty() { out.push("  ${s.paint(.Red, line)}\n") }
+    }
+    out
+}

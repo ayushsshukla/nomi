@@ -1,0 +1,132 @@
+/// Turns answers into text for people.
+namespace nomi_cli
+
+/// `text` followed by spaces up to `width` characters.
+priv fn pad(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, clean(text), width, std.text.Char(32))
+    out
+}
+
+/// The longest name, up to 32 characters, for lining up columns.
+priv fn widest(names: Vec<str>) -> u64 {
+    let w: u64 = 0
+    for n in names { w = std.num.max(w, std.num.min(n.len(), 32)) }
+    w
+}
+
+/// `3 inputs`, `1 input`.
+priv fn count(n: u64, one: str) -> str {
+    if n == 1 { return "1 $one" }
+    if one.ends_with("y") { "$n ${one[0..one.len() - 1]}ies" } else { "$n ${one}s" }
+}
+
+/// The first line of every report: the name in bold, then dim facts.
+priv fn title(s: Style, name: str, facts: Vec<str>) -> str {
+    let dot = if s.ascii { " | " } else { " · " }
+    "\n  ${s.paint(.Bold, name)}  ${s.paint(.Dim, std.text.join(facts, dot))}\n"
+}
+
+/// All the problems of a refusal.
+pub fn problems_text(s: Style, list: Vec<nomi.agent.Problem>, more: Option<u64>) -> str {
+    let out = ""
+    for p in list {
+        out.push("  ${s.paint(.Red, p.code)}")
+        if !p.at.is_empty() { out.push("  ${s.paint(.Bold, p.at)}") }
+        if !p.place.is_empty() { out.push("  ${s.paint(.Dim, p.place)}") }
+        out.push("\n    ${clean(p.message)}\n")
+        if p.suggest is .Some(e) { out.push("    ${s.paint(.Dim, "Try")} ${clean(std.json.encode(e))}\n") }
+    }
+    if more is .Some(n) { out.push("  ${s.paint(.Dim, "and $n more")}\n") }
+    out
+}
+
+priv fn signal_text(x: nomi.json.Signal) -> str {
+    let out = ""
+    for f in x.op.refs() {
+        if x.ref(f) is .Some(name) { out.push("  ${f.text()}=${clean(name)}") }
+    }
+    if x.value is .Some(v) { out.push("  value=${nomi.json.digits(v.value)}") }
+    if x.reset is .Some(v) { out.push("  reset=${nomi.json.digits(v.value)}") }
+    if x.hi is .Some(hi) { out.push("  hi=$hi") }
+    if x.lo is .Some(lo) { out.push("  lo=$lo") }
+    out
+}
+
+/// The name of an operation as the format writes it.
+priv fn op_text(op: nomi.json.OpName) -> str { std.json.encode(op).replace("\"", "") }
+
+pub fn show_text(s: Style, name: str, r: nomi.agent.ShowReply) -> str {
+    if r.signal is .Some(x) { return one_signal(s, x, r) }
+    let facts: Vec<str> = [count(r.inputs.len(), "input"), count(r.outputs.len(), "output"), count(r.registers.len(), "register")]
+    if !r.memories.is_empty() { facts.push(count(r.memories.len(), "memory")) }
+    facts.push("rev ${r.rev}")
+    facts.push("spec ${r.spec}")
+    // Kind, name, width and the rest.
+    let rows: Vec<(str, str, str, str)> = []
+    for i in r.inputs { rows.push(("in", i.name.clone(), "${i.width}", "")) }
+    for o in r.outputs {
+        let from = if o.signal == o.name { "" } else { "= ${o.signal}" }
+        if o.valid_when is .Some(v) { from.push(" when $v") }
+        rows.push(("out", o.name.clone(), "${o.width}", from))
+    }
+    for x in r.registers { rows.push(("reg", x.name.clone(), "${x.width}", "reset ${nomi.json.digits(x.reset.value)}")) }
+    for m in r.memories { rows.push(("mem", m.name.clone(), "${m.width}", "${nomi.json.digits(m.depth.value)} words")) }
+    for p in r.properties {
+        let kind = match p.kind {
+            .Check => "check"
+            .Assume => "assume"
+            .Cover => "cover"
+        }
+        rows.push((kind, p.name.clone(), "", "= ${p.signal}"))
+    }
+    let w = widest([row.1.clone() for row in rows])
+    let out = title(s, name, facts)
+    out.push("\n")
+    for (kind, item, width, rest) in rows {
+        out.push("  ${s.paint(.Dim, pad(kind, 6))} ${pad(item, w)}  $width")
+        if !rest.is_empty() { out.push("${pad("", 2 - width.len())}  ${s.paint(.Dim, rest)}") }
+        out.push("\n")
+    }
+    if r.more is .Some(n) { out.push("  ${s.paint(.Dim, "and $n more, see --limit")}\n") }
+    out
+}
+
+priv fn one_signal(s: Style, x: nomi.json.Signal, r: nomi.agent.ShowReply) -> str {
+    let out = title(s, x.name, [count(x.width, "bit"), "rev ${r.rev}"])
+    out.push("\n  ${op_text(x.op)}${signal_text(x)}\n")
+    if !r.used_by.is_empty() {
+        out.push("\n  ${s.paint(.Dim, "Read by")}\n")
+        for u in r.used_by { out.push("    ${clean(u.name)}  ${s.paint(.Dim, u.field)}\n") }
+    }
+    if !r.cone.is_empty() {
+        out.push("\n  ${s.paint(.Dim, "Affected by")}\n")
+        for name in r.cone { out.push("    ${clean(name)}\n") }
+    }
+    if r.more is .Some(n) { out.push("  ${s.paint(.Dim, "and $n more, see --limit")}\n") }
+    out
+}
+
+pub fn sim_text(s: Style, name: str, r: nomi.agent.SimReply) -> str {
+    let out = title(s, name, [count(r.at_cycle + 1, "cycle"), "rev ${r.rev}"])
+    out.push("\n")
+    let w = "${r.at_cycle}".len()
+    for c in r.changes {
+        let sets = std.text.join(["${clean(v.0)}=${nomi.json.digits(v.1.value)}" for v in c.set.list], "  ")
+        let at = ""
+        std.text.push_pad_start(mut at, "${c.cycle}", w, std.text.Char(32))
+        out.push("  ${s.paint(.Dim, at)}  $sets\n")
+    }
+    if r.more is .Some(n) { out.push("  ${s.paint(.Dim, "and ${count(n, "cycle")} more, see --limit")}\n") }
+    out.push("\n")
+    let property = r.property.clone() ?? ""
+    out.push(match r.stop {
+        .Done if r.checks == 0 => s.status(.Unknown, "finished", "nothing was checked", "the circuit has no checks")
+        .Done => s.status(.Partial, "held", count(r.checks, "check"), "with these inputs only")
+        .CheckBroken => s.status(.Bad, "violated", property, "in cycle ${r.at_cycle}")
+        .AssumeBroken => s.status(.Unknown, "stopped", property, "these inputs break this assumption in cycle ${r.at_cycle}")
+        .OverLimit => s.status(.Unknown, "stopped", "cycle limit", "after ${count(r.at_cycle + 1, "cycle")}")
+    })
+    for x in r.covered { out.push(s.status(.Good, "covered", x, "")) }
+    out
+}

@@ -1,0 +1,8 @@
+/// The `nomi` command. Build it with `blood build nomi_cli.main -o build/nomi`.
+Package {
+    name: "nomi_cli"
+    version: "0.1.0"
+    entry: "nomi_cli.main"
+    caps: [.Env, .Fs, .Random, .Stdio]
+    deps: [Dep { name: "nomi.agent" }, Dep { name: "nomi.json" }, Dep { name: "nomi.mcp", caps: [.Stdio, .Random] }, Dep { name: "mcp" , source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }]
+}
