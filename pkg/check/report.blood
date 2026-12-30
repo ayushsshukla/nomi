@@ -20,9 +20,9 @@ pub struct Options {
     /// `fuzz` starts its random numbers here. The same seed gives the same runs.
     pub seed: u64 = 1
     /// How many runs from reset `fuzz` makes.
-    pub runs: u64 = 200
+    pub runs: u64 = 1000
     /// How many cycles each of those runs may last.
-    pub cycles: u64 = 60
+    pub cycles: u64 = 100
     /// How many shorter variants of a failing run `fuzz` tries.
     pub shrinks: u64 = 2000
     /// A `bt1_` token from an earlier `Report`. When set, `fuzz` only repeats that run.

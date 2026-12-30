@@ -1,0 +1,78 @@
+namespace nomi.check
+
+test "random runs that find nothing are only a sample" {
+    let c = nomi.elaborate(counter(3, 5, 5))?
+    let r = fuzz(c, Options { runs: 20, cycles: 30 })
+    assert r.verdict == .Sampled { runs: 20, cycles: 600 }
+    assert r.covers[0].status is .Reached { .. }
+    assert !r.is_proved()
+    assert r.token.is_none()
+}
+
+test "a failing run is cut down to the shortest one and can be repeated" {
+    let c = nomi.elaborate(counter(3, 6, 3))?
+    let r = fuzz(c)
+    assert r.verdict == .Violated { property: "in_range", cycle: 4, inputs: [[1], [1], [1], [1], [0]] }
+    let .Some(token) = r.token else { fail std.NotFound {} }
+    assert token.starts_with("bt1_")
+    // The token does not depend on how long the runs may be.
+    let again = fuzz(c, Options { replay: token.clone(), cycles: 2 })
+    assert again.verdict == r.verdict
+    assert again.token == r.token
+    // With the bug fixed the same run passes.
+    let fixed = fuzz(nomi.elaborate(counter(3, 6, 6))?, Options { replay: token.clone() })
+    assert fixed.verdict == .Sampled { runs: 1, cycles: 5 }
+}
+
+test "a token that does not fit is refused" {
+    let c = nomi.elaborate(counter(3, 6, 3))?
+    let .Some(token) = fuzz(c).token else { fail std.NotFound {} }
+    let other = nomi.elaborate(shift_fifo(false))?
+    assert fuzz(other, Options { replay: token.clone() }).verdict == .Unknown(.BadReplay)
+    assert fuzz(c, Options { replay: "bt1_nonsense" }).verdict == .Unknown(.BadReplay)
+}
+
+test "random runs find the queue without a guard" {
+    let c = nomi.elaborate(shift_fifo(false))?
+    let r = fuzz(c)
+    let shortest = prove(c)
+    let .Violated { cycle, inputs, .. } = r.verdict else { fail std.NotFound {} }
+    assert shortest.verdict is .Violated { cycle: 3, .. }
+    assert cycle == 3 && inputs.len() == 4
+}
+
+test "corner values of wide inputs are tried" {
+    let b = nomi.Builder.new("corners")
+    let x = b.input("x", 64)
+    let y = b.input("y", 32)
+    let seen_x = b.eq_lit(x, std.u64.MAX)
+    let seen_y = b.eq_lit(y, 0x8000_0000)
+    let both = b.and(seen_x, seen_y)
+    let ok = b.not(both)
+    b.check("not_both", ok)
+    let r = fuzz(nomi.elaborate(b.finish())?)
+    assert r.verdict == .Violated { property: "not_both", cycle: 0, inputs: [[std.u64.MAX, 0x8000_0000]] }
+}
+
+test "random inputs respect assumptions and listed values" {
+    assert fuzz(nomi.elaborate(limited(2))?, Options { runs: 20 }).verdict is .Sampled { runs: 20, .. }
+    assert fuzz(nomi.elaborate(limited(0))?, Options { runs: 20 }).verdict == .Unknown(.NoLegalInputFound)
+    let c = nomi.elaborate(limited(3))?
+    assert fuzz(c, Options { runs: 20, choices: [Choice { port: "x", values: [0, 1] }] }).verdict is .Sampled { .. }
+    assert fuzz(c, Options { runs: 20 }).verdict is .Violated { cycle: 1, .. }
+}
+
+test "a violation can be replayed and traced back to its signals" {
+    let c = nomi.elaborate(shift_fifo(false))?
+    let r = prove(c)
+    let .Violated { property, cycle, inputs } = r.verdict else { fail std.NotFound {} }
+    let trace = replay(c, inputs)
+    assert trace.cycles.len() == cycle + 1
+    let .Some(p) = c.netlist().properties.find_index({ q => q.name == property }) else { fail std.NotFound {} }
+    let cond = c.netlist().properties[p].cond.index.to_u64()
+    for i in 0..cycle { assert trace.cycles[i][cond] == 1 }
+    assert trace.cycles[cycle][cond] == 0
+    let names = suspects(c, r.verdict)
+    assert names == ["push", "pop", "v0", "v1", "model_count"]
+    assert suspects(c, .Sampled { runs: 1, cycles: 1 }).is_empty()
+}

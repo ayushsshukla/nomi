@@ -1,0 +1,43 @@
+/// Turns a violation back into signals to look at.
+namespace nomi.check
+
+/// Runs `inputs` from reset and records every signal in every cycle.
+///
+/// Each row holds one value per port in `Circuit.inputs` order, as in `Verdict.Violated`.
+/// Traps when a row is too short.
+pub fn replay(c: nomi.Circuit, inputs: Vec<Vec<u64>>) -> nomi.Trace {
+    let state = nomi.State.reset(c)
+    let frame = nomi.Frame.new(c)
+    let trace = nomi.Trace { cycles: [] }
+    for row in inputs {
+        nomi.evaluate(c, state, row, mut frame)
+        trace.cycles.push(frame.values.clone())
+        state.advance(c, frame)
+    }
+    trace
+}
+
+/// The named signals that can have caused a violation, in declaration order. Empty when `v` is
+/// not a violation of `c`. Signals that were never given a name are left out.
+pub fn suspects(c: nomi.Circuit, v: Verdict) -> Vec<str> {
+    let names: Vec<str> = []
+    if v is .Violated { property, cycle, .. } {
+        for p in c.netlist().properties {
+            if p.name != property { continue }
+            for id in nomi.cone(c, p.cond, cycle) {
+                let name = c.netlist().node(id).name.clone()
+                if !is_auto(name) { names.push(move name) }
+            }
+        }
+    }
+    names
+}
+
+/// Whether `name` is one that `Builder` made up, such as `_12`.
+priv fn is_auto(name: str) -> bool {
+    if name.len() < 2 || name.byte(0) != '_' { return false }
+    for i in 1..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return false }
+    }
+    true
+}

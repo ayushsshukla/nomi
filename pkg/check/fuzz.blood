@@ -1,0 +1,194 @@
+/// Looks for broken checks with random inputs.
+///
+/// Every choice of a run is recorded on a `std.Tape`, which is what makes a failing run
+/// repeatable and lets it be cut down to a short one.
+namespace nomi.check
+
+/// How often one cycle may draw new inputs before its assumptions count as impossible to meet.
+priv const TRIES: u64 = 20
+
+/// The bound of the first draw, which is the number of cycles after the first one. It is fixed so
+/// that a token does not depend on `Options.cycles`.
+priv const MOST_CYCLES: u64 = 1 << 32
+
+/// Runs the circuit from reset many times with random legal inputs. A failing run is shortened,
+/// and the report's `token` repeats it when it is given back as `Options.replay`.
+///
+/// 1-bit inputs are often mostly 0 or mostly 1 for a whole run, so that queues fill and drain.
+/// Wider inputs are often 0, 1, the largest value or only the top bit.
+pub fn fuzz(c: nomi.Circuit, opts: Options = Options {}) -> Report {
+    let r = start_report(c, .Fuzz)
+    if r.checks == 0 && r.covers.is_empty() { return unknown(move r, .NothingToCheck) }
+    let ports = match move ports_of(c, opts.choices) {
+        .Ok(p) => p
+        .Err(e) => return unknown(move r, move e)
+    }
+    let run = run_new(c)
+    if !opts.replay.is_empty() { return repeat(c, opts.replay, ports, mut run, move r) }
+    if opts.cycles == 0 {
+        r.verdict = .Sampled { runs: 0, cycles: 0 }
+        return r
+    }
+
+    let runs: u64 = 0
+    let cycles: u64 = 0
+    for i in 0..opts.runs {
+        let seed = std.rand.splitmix_word(std.rand.splitmix_mix(opts.seed), i)
+        let tape = std.tape.fresh(seed)
+        // The length is not left to chance, because longer runs find more.
+        tape.draws.push(opts.cycles - 1)
+        play(c, ports, mut tape, mut run)
+        r.steps += run.steps
+        for k in 0..r.covers.len() {
+            if r.covers[k].status is .NotReached { r.covers[k].status = run.covers[k].status }
+        }
+        if run.broken.is_some() {
+            let draws = shorten(c, ports, tape, opts.shrinks, mut run)
+            return failed(c, seed, draws, ports, mut run, move r)
+        }
+        if run.cycles > 0 { runs += 1 }
+        cycles += run.cycles
+    }
+    if runs == 0 && opts.runs > 0 { return unknown(move r, .NoLegalInputFound) }
+    r.verdict = .Sampled { runs, cycles }
+    r
+}
+
+/// One run and the buffers it reuses.
+priv struct Run {
+    frame: nomi.Frame
+    conds: Vec<nomi.NodeId>
+    covers: Vec<CoverResult>
+    // Input values of all cycles, one row after another.
+    inputs: Vec<u64>
+    row: Vec<u64>
+    // Legal cycles run, with the failing one.
+    cycles: u64
+    // Cycles run, with those whose inputs were not legal.
+    steps: u64
+    // The property that was 0 in the last cycle.
+    broken: Option<u64>
+}
+
+priv fn run_new(c: nomi.Circuit) -> Run {
+    Run {
+        frame: nomi.Frame.new(c)
+        conds: cover_conds(c)
+        covers: start_report(c, .Fuzz).covers
+        inputs: []
+        row: Vec.filled(c.inputs().len(), 0)
+        cycles: 0
+        steps: 0
+        broken: .None
+    }
+}
+
+/// Runs from reset until a check breaks, the tape's length is reached, or no legal input is found.
+priv fn play(c: nomi.Circuit, ports: Ports, mut tape: std.Tape, mut run: Run) {
+    run.inputs.clear()
+    run.cycles = 0
+    run.steps = 0
+    run.broken = .None
+    for i in 0..run.covers.len() { run.covers[i].status = .NotReached }
+    let state = nomi.State.reset(c)
+    let length = tape.pick(MOST_CYCLES) + 1
+    let moods: Vec<u64> = []
+    for p in ports.list { moods.push(if is_flag(p) { tape.pick(3) } else { 0 }) }
+    while run.cycles < length && tape.bad.is_none() {
+        let start = tape.at
+        let legal = for _ in 0..TRIES {
+            for i in 0..ports.list.len() { run.row[i] = draw_value(ports.list[i], moods[i], mut tape) }
+            nomi.evaluate(c, state, run.row, mut run.frame)
+            run.steps += 1
+            if nomi.assumptions_hold(c, run.frame) { break true }
+        } else { false }
+        if !legal { return }
+        // Shortening can now remove this cycle and count one less.
+        tape.mark(0, start)
+        for v in run.row { run.inputs.push(v) }
+        note_covers(run.conds, run.frame, run.cycles, mut run.covers)
+        run.cycles += 1
+        run.broken = nomi.broken_check(c, run.frame)
+        if run.broken.is_some() { return }
+        state.advance(c, run.frame)
+    }
+}
+
+/// A free 1-bit port, which gets a mood for the whole run.
+priv fn is_flag(p: Port) -> bool { p.width == 1 && p.values.is_empty() }
+
+/// Draws one input value. All draws at 0 give the value 0, or the smallest listed one.
+priv fn draw_value(p: Port, mood: u64, mut tape: std.Tape) -> u64 {
+    if !p.values.is_empty() { return p.values[tape.pick(p.values.len())] }
+    if p.width == 1 {
+        // 1 in half of the cycles, in one of eight, or in seven of eight.
+        let zeros: u64 = match mood {
+            0 => 4
+            1 => 7
+            _ => 1
+        }
+        return if tape.pick(8) >= zeros { 1 } else { 0 }
+    }
+    // Both draws are always made, so that a change to one does not shift the rest of the tape.
+    let kind = tape.pick(8)
+    let most = nomi.mask(p.width)
+    let any = if p.width == 64 { tape.pick_any() } else { tape.pick(most + 1) }
+    match kind {
+        0 => 0
+        1 => 1
+        2 => most
+        3 => 1 << (p.width.to_u64() - 1)
+        _ => any
+    }
+}
+
+/// Finds a shorter tape that still breaks some check.
+priv fn shorten(c: nomi.Circuit, ports: Ports, tape: std.Tape, tries: u64, mut run: Run) -> Vec<u64> {
+    let first = std.Tape.replaying_strict(tape.used_draws())
+    first.spans = tape.spans.clone()
+    let cursor = std.tape.ShrinkCursor.new(move first, tries)
+    while cursor.next_candidate() is .Some(next) {
+        let t = std.Tape.replaying_strict(next.draws)
+        play(c, ports, mut t, mut run)
+        if run.broken.is_none() || t.bad.is_some() {
+            cursor.record_reject()
+            continue
+        }
+        let better = std.Tape.replaying_strict(t.used_draws())
+        better.at = better.draws.len()
+        better.spans = t.spans.clone()
+        let _ = cursor.record_tape(move better)
+    }
+    cursor.best().draws.clone()
+}
+
+/// The name a token carries, so that it is not used on another circuit.
+priv fn token_name(c: nomi.Circuit) -> str { "nomi.${c.netlist().name}" }
+
+/// Runs the final tape once more and reports what it breaks.
+priv fn failed(c: nomi.Circuit, seed: u64, draws: Vec<u64>, ports: Ports, mut run: Run, move r: Report) -> Report {
+    let tape = std.Tape.replaying_strict(draws)
+    play(c, ports, mut tape, mut run)
+    let .Some(p) = run.broken else { return unknown(move r, .BadReplay) }
+    let width = ports.list.len()
+    let inputs: Vec<Vec<u64>> = []
+    for i in 0..run.cycles { inputs.push(run.inputs.slice(i * width, (i + 1) * width)) }
+    r.verdict = .Violated { property: c.netlist().properties[p].name.clone(), cycle: run.cycles - 1, inputs: move inputs }
+    r.token = .Some(std.tape.replay_token(token_name(c), seed, draws))
+    r
+}
+
+/// Repeats the run of a token.
+priv fn repeat(c: nomi.Circuit, token: str, ports: Ports, mut run: Run, move r: Report) -> Report {
+    let decoded: Option<std.tape.Replay> = try std.tape.decode_token(token)
+    let .Some(saved) = move decoded else { return unknown(move r, .BadReplay) }
+    if saved.suite != token_name(c) { return unknown(move r, .BadReplay) }
+    let tape = std.Tape.replaying_strict(saved.draws)
+    play(c, ports, mut tape, mut run)
+    if std.tape.check_exact(tape).is_some() { return unknown(move r, .BadReplay) }
+    r.steps = run.steps
+    r.covers = run.covers.clone()
+    if run.broken.is_some() { return failed(c, saved.seed, saved.draws, ports, mut run, move r) }
+    r.verdict = .Sampled { runs: 1, cycles: run.cycles }
+    r
+}
