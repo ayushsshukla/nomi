@@ -1,5 +1,7 @@
 /// RV32I as plain code: one instruction at a time, with no clock and no circuit.
 /// It is written from the instruction set manual, not from the core, so that each can check the other.
+/// Misaligned accesses follow PicoRV32: a store still writes, at the address rounded down, and a
+/// jump finishes and only then traps, at its target.
 namespace nomi.riscv
 
 /// The registers and the program counter. Values are 32 bits, held in the low half of a `u64`.
@@ -23,9 +25,9 @@ pub fn Model.run(mut m: Model, mut board: Board, limit: u64) -> u64 {
     count
 }
 
-/// Runs one instruction. A trapping instruction changes nothing but `trapped`, except that a
-/// misaligned store still writes, at the address rounded down, as PicoRV32 does.
+/// Runs one instruction, or traps.
 pub fn Model.step(mut m: Model, mut board: Board) {
+    if m.pc % 4 != 0 { m.trapped = true }
     if m.trapped { return }
     let word = board.read(m.pc)
     let rd = field(word, 11, 7)
@@ -64,12 +66,8 @@ pub fn Model.step(mut m: Model, mut board: Board) {
     }
 }
 
-/// Moves on to `next`, unless that address is misaligned.
+/// Stores the result, if there is one, and moves on to `next`.
 priv fn Model.finish(mut m: Model, rd: u64, value: Option<u64>, next: u64) {
-    if next % 4 != 0 {
-        m.trapped = true
-        return
-    }
     if value is .Some(v) && rd != 0 { m.x[rd] = v }
     m.pc = next
 }

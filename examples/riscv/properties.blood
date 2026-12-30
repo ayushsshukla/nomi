@@ -34,7 +34,10 @@ pub fn core_properties(mut b: nomi.Builder, step: Steps, pc: nomi.Wire, write: R
     b.check("trap_sticky", b.or(b.not(trapped), step.trap))
     b.check("trap_silences_the_bus", b.not(b.and(step.trap, b.or(step.fetch, step.memory))))
     b.check("register_0_never_written", b.not(b.and(write.en, b.eq_lit(write.rd, 0))))
-    b.check("pc_word_aligned", b.eq_lit(b.slice(pc, 1, 0), 0))
+    // A jump may leave a misaligned address in `pc`, but nothing fetched from there is run.
+    let running = b.or(step.decode, b.or(step.execute, step.memory))
+    let aligned = b.eq_lit(b.slice(pc, 1, 0), 0)
+    b.check("only_aligned_instructions_run", b.or(b.not(running), aligned))
     b.cover("trap_reached", step.trap)
 }
 

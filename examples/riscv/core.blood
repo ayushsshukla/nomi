@@ -6,8 +6,8 @@
 /// The bus works like PicoRV32's native one. A request starts when `mem_valid` rises and stays
 /// unchanged until `mem_ready`, and `mem_valid` is 0 for at least one cycle between requests.
 /// `mem_wstrb` is 0 for reads. ECALL, EBREAK, unknown instructions, and misaligned loads, stores
-/// and jumps stop the core for good and raise `trap`. A misaligned store first writes to the
-/// address rounded down, because PicoRV32 does.
+/// and jumps stop the core for good and raise `trap`. A misaligned access still makes its one
+/// request, at the address rounded down, and the core stops after it, because PicoRV32 does so.
 namespace nomi.riscv
 
 /// One bit for each step, so exactly one is 1 at a time.
@@ -102,13 +102,13 @@ pub fn build() -> nomi.Netlist {
     b.write(registers, write.en, write.rd, result)
 
     // Traps, and the order of the steps.
-    let bad_load = b.name(b.and(d.load, is_misaligned(mut b, d.funct3, sum)), "misaligned_load")
-    let bad_jump = b.name(b.and(redirects, b.bit(target, 1)), "misaligned_jump")
-    let refused = b.or(bad_load, bad_jump)
-    // A misaligned load never gets as far as the memory step, so there this can only be a store.
-    let bad_store = b.name(is_misaligned(mut b, d.funct3, address), "misaligned_store")
-    let accesses = b.or(d.load, d.store)
-    b.drive(state, next_state(mut b, step, ready, d.legal, refused, accesses, bad_store))
+    let route = Route {
+        bad_fetch: b.name(b.bit(pc, 1), "misaligned_fetch")
+        legal: d.legal
+        accesses: b.or(d.load, d.store)
+        bad_access: b.name(is_misaligned(mut b, d.funct3, address), "misaligned_access")
+    }
+    b.drive(state, next_state(mut b, step, ready, route))
 
     let storing = b.name(b.and(step.memory, d.store), "storing")
     let word_address = b.slice(b.mux(step.fetch, pc, address), 31, 2)
@@ -147,16 +147,25 @@ priv fn steps(mut b: nomi.Builder, state: nomi.Wire) -> Steps {
     }
 }
 
+/// What decides the way through the steps.
+@derive(Copy)
+pub struct Route {
+    pub bad_fetch: nomi.Wire
+    pub legal: nomi.Wire
+    pub accesses: nomi.Wire
+    pub bad_access: nomi.Wire
+}
+
 /// The step after this one. A value of `state` that should not exist leads to a trap.
-priv fn next_state(mut b: nomi.Builder, step: Steps, ready: nomi.Wire, legal: nomi.Wire, refused: nomi.Wire, accesses: nomi.Wire, bad_store: nomi.Wire) -> nomi.Wire {
+priv fn next_state(mut b: nomi.Builder, step: Steps, ready: nomi.Wire, route: Route) -> nomi.Wire {
     let fetch = b.lit(FETCH, 6)
     let trap = b.lit(TRAP, 6)
     let memory = b.lit(MEMORY, 6)
     let writeback = b.lit(WRITEBACK, 6)
-    let after_fetch = b.mux(ready, b.lit(DECODE, 6), fetch)
-    let after_decode = b.mux(legal, b.lit(EXECUTE, 6), trap)
-    let after_execute = b.mux(refused, trap, b.mux(accesses, memory, writeback))
-    let after_memory = b.mux(ready, b.mux(bad_store, trap, writeback), memory)
+    let after_fetch = b.mux(ready, b.mux(route.bad_fetch, trap, b.lit(DECODE, 6)), fetch)
+    let after_decode = b.mux(route.legal, b.lit(EXECUTE, 6), trap)
+    let after_execute = b.mux(route.accesses, memory, writeback)
+    let after_memory = b.mux(ready, b.mux(route.bad_access, trap, writeback), memory)
     let late = b.mux(step.memory, after_memory, b.mux(step.writeback, fetch, trap))
     let early = b.mux(step.decode, after_decode, b.mux(step.execute, after_execute, late))
     b.name(b.mux(step.fetch, after_fetch, early), "next_state")
