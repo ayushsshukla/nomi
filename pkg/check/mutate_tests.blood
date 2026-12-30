@@ -60,13 +60,17 @@ test "logic built only for properties is left alone" {
     assert r.caught + r.missed + r.same + r.undecided == 6
 }
 
-test "a memory that is never written is noticed" {
+test "a memory that is written never or always is told apart" {
     let c = nomi.elaborate(ring_fifo(false))?
-    let s = Site { kind: .WriteStuckAt0, node: 0, mem: true }
-    let all = sites_of(c)
-    assert all.find_index({ x => x.mem && x.kind == .WriteStuckAt0 }).is_some()
-    let r = judge(c, s, start_report(c, .Prove), Options {})
-    assert r == .Missed { output: "dout", inputs: [[0, 1, 1], [0, 0, 0]] }
+    let sites = sites_of(c)
+    let count = sites.len()
+    assert sites[count - 2].kind == .WriteStuckAt0 && sites[count - 1].kind == .WriteStuckAt1
+    let never = judge(c, sites[count - 2], start_report(c, .Prove), Options {})
+    assert never == .Missed { output: "dout", inputs: [[0, 1, 1], [0, 0, 0]] }
+    // Writing all the time only does harm once the queue is full: two pushes, then a stray write.
+    let always = judge(c, sites[count - 1], start_report(c, .Prove), Options {})
+    let .Missed { output, inputs } = always else { fail std.NotFound {} }
+    assert output == "dout" && inputs.len() == 4
 }
 
 test "a design that fails its own checks is not changed" {

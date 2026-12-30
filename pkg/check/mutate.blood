@@ -13,6 +13,8 @@ pub enum FaultKind {
     SwapOperator
     /// The memory is never written.
     WriteStuckAt0
+    /// The memory is written on every clock edge.
+    WriteStuckAt1
     /// The lowest bit of the reset value is flipped.
     ResetFlipped
     /// The constant is one more, or 0 when that does not fit.
@@ -57,7 +59,7 @@ pub struct MutationReport {
 /// The counts in one sentence, then one line for each change that was missed or not settled.
 pub fn MutationReport.text(r: MutationReport) -> str {
     if r.baseline.verdict is .Violated { .. } | .Unknown(_) { return "Nothing was changed, because the design itself does not pass. ${r.baseline.text()}" }
-    let out = "Tried ${r.mutants.len()} of ${r.sites} changes: ${r.caught} caught, ${r.missed} missed, ${r.same} without effect, ${r.undecided} undecided."
+    let out = "Tried ${r.mutants.len()} of ${count_text(r.sites, "change")}: ${r.caught} caught, ${r.missed} missed, ${r.same} without effect, ${r.undecided} undecided."
     for m in r.mutants {
         if m.outcome is .Missed { output, inputs } { out.push("\nMissed: ${m.text}. Output $output is wrong in cycle ${inputs.len() - 1}.") }
         if m.outcome is .Undecided { out.push("\nUndecided: ${m.text}.") }
@@ -141,7 +143,9 @@ priv fn sites_of(c: nomi.Circuit) -> Vec<Site> {
         }
     }
     for m in 0..net.mems.len() {
-        if live_mems[m] && net.mems[m].write.is_some() { sites.push(Site { kind: .WriteStuckAt0, node: m.to_u32(), mem: true }) }
+        if !live_mems[m] || net.mems[m].write.is_none() { continue }
+        sites.push(Site { kind: .WriteStuckAt0, node: m.to_u32(), mem: true })
+        sites.push(Site { kind: .WriteStuckAt1, node: m.to_u32(), mem: true })
     }
     sites
 }
@@ -186,7 +190,12 @@ priv fn broken_copy(net: nomi.Netlist, s: Site) -> nomi.Netlist {
     let out = net.clone()
     let i = s.node.to_u64()
     if s.mem {
+        let port = out.mems[i].write
         out.mems[i].write = .None
+        if s.kind == .WriteStuckAt1 && port is .Some(w) {
+            let on = push_node(mut out, "", 1, .Const(1))
+            out.mems[i].write = .Some(nomi.Write { en: on, addr: w.addr, data: w.data })
+        }
         return out
     }
     let width = out.nodes[i].width
@@ -215,6 +224,7 @@ priv fn describe(c: nomi.Circuit, s: Site) -> str {
     let i = s.node.to_u64()
     let what = match s.kind {
         .WriteStuckAt0 => return "memory $name is never written"
+        .WriteStuckAt1 => return "memory $name is written in every cycle"
         .EnableStuckAt1 => return "register $name loads in every cycle"
         .EnableStuckAt0 => return "register $name never loads"
         .ResetFlipped => return "register $name has the lowest bit of its reset value flipped"
