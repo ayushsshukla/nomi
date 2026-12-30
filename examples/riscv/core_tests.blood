@@ -105,7 +105,8 @@ fails { nomi.Faults, std.NotFound, std.sys.IoError, std.Malformed, std.Overflow 
         for waits in all_waits() {
             let m = machine(Board.new(program.image, RAM_WORDS), waits.clone())?
             std.test.assert_eq("$group/$name stops", run(mut m, 2_000_000), Stop.Trapped)
-            std.test.assert_eq("$group/$name writes", first_difference(m.board.writes, program.writes), "")
+            let difference = first_difference(m.board.writes, program.writes)
+            std.test.assert_msg(difference.is_empty(), "$group/$name $difference")
         }
     }
 }
