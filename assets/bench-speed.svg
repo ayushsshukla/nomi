@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 282" role="img" aria-label="Simulation speed of the same core. Verilator: 15.91, PyRTL: 2.45, nomi: 1.17, Icarus Verilog: 0.12, Amaranth: 0.010.">
+<style>
+  text { font-family: -apple-system, "Segoe UI", system-ui, Helvetica, Arial, sans-serif; fill: #1f2328 }
+  .title { font-size: 20px; font-weight: 650 }
+  .note { font-size: 14px; fill: #59636e }
+  .label { font-size: 15px }
+  .value { font-size: 15px; font-variant-numeric: tabular-nums }
+  .strong { font-weight: 650 }
+  .nomi { fill: #E5484D } .other { fill: #8FA3B5 }
+  @media (prefers-color-scheme: dark) { text { fill: #f0f6fc } .note { fill: #9198a1 } }
+</style>
+<text class="title" x="0" y="24">Simulation speed of the same core</text>
+<text class="note" x="0" y="50">Million clock cycles a second, once built. Longer is better.</text>
+<text class="label" x="222" y="101" text-anchor="end">Verilator</text>
+<rect class="other" x="236" y="84" width="434.0" height="24" rx="3"/>
+<text class="value" x="680.0" y="101">15.91</text>
+<text class="label" x="222" y="139" text-anchor="end">PyRTL</text>
+<rect class="other" x="236" y="122" width="66.9" height="24" rx="3"/>
+<text class="value" x="312.9" y="139">2.45</text>
+<text class="label strong" x="222" y="177" text-anchor="end">nomi</text>
+<rect class="nomi" x="236" y="160" width="32.0" height="24" rx="3"/>
+<text class="value strong" x="278.0" y="177">1.17</text>
+<text class="label" x="222" y="215" text-anchor="end">Icarus Verilog</text>
+<rect class="other" x="236" y="198" width="3.4" height="24" rx="3"/>
+<text class="value" x="249.4" y="215">0.12</text>
+<text class="label" x="222" y="253" text-anchor="end">Amaranth</text>
+<rect class="other" x="236" y="236" width="2.0" height="24" rx="3"/>
+<text class="value" x="248.0" y="253">0.010</text>
+</svg>

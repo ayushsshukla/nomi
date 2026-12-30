@@ -26,6 +26,18 @@ nomi is a library for designing and checking digital hardware. You describe a ci
 
 nomi says `proved` only when it has explored every state. Anything less is `bounded` or `sampled`.
 
+## How fast
+
+**Change a RISC-V core and rerun its 37 instruction tests in 0.04 seconds.** That is 7 times faster than Icarus Verilog and 70 times faster than Verilator's quickest build, because there is nothing to compile: nomi loads the patched circuit and runs it.
+
+<p align="center"><img src="assets/bench-edit.svg" alt="Seconds from changing the core to the last test result: nomi with the circuit patched 0.039, Icarus Verilog 0.29, nomi with the Blood source edited 0.57, Verilator 2.76 at O0 and 4.05 at O3" width="760"></p>
+
+For long runs, use Verilator: once built, it simulates about 14 times faster than nomi. nomi can write the Verilog for it.
+
+<p align="center"><img src="assets/bench-speed.svg" alt="Million clock cycles a second: Verilator 15.9, PyRTL 2.45, nomi 1.17, Icarus Verilog 0.12, Amaranth 0.01" width="760"></p>
+
+<sub>Same core and programs in every tool, with every bus write checked. Medians on a shared 2.3 GHz Xeon server. [Method, versions and how to rerun](bench/README.md).</sub>
+
 ## A RISC-V core, checked against PicoRV32
 
 [`examples/riscv`](examples/riscv) is an RV32I processor written in nomi. Its Verilog takes the place of [PicoRV32](https://github.com/YosysHQ/picorv32) in the same testbench, and makes identical bus writes on 78 programs, including PicoRV32's own 37 RV32I instruction tests.
