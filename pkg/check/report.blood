@@ -109,8 +109,9 @@ pub struct Report {
     pub token: Option<str>
 }
 
-/// Whether every check was proved. Unreachable covers and dead ends are in `text`.
-pub fn Report.is_proved(r: Report) -> bool { r.verdict is .Proved { .. } }
+/// Whether there is at least one check and all of them were proved. Unreachable covers and dead
+/// ends do not change this, so show `text` as well.
+pub fn Report.is_proved(r: Report) -> bool { r.checks > 0 && r.verdict is .Proved { .. } }
 
 /// The covers that were not reached, by name.
 pub fn Report.missed_covers(r: Report) -> Vec<str> {
@@ -145,6 +146,7 @@ priv fn unknown_text(reason: UnknownReason) -> str {
 /// The report in one short paragraph.
 pub fn Report.text(r: Report) -> str {
     let out = match r.verdict {
+        .Proved { states, .. } if r.checks == 0 => "Nothing was proved, because there are no checks. All $states reachable states were visited."
         .Proved { states, depth } => "Proved ${r.checks} checks over all $states reachable states, up to $depth clock edges from reset."
         .Bounded { states, depth, reason } => "Not proved: ${r.checks} checks held in all runs of $depth cycles over $states states, stopped by ${stop_text(reason)}."
         .Sampled { runs, cycles } => "Not proved: ${r.checks} checks held in $runs random runs, $cycles cycles in total."

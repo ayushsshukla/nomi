@@ -123,6 +123,15 @@ test "a circuit with nothing to check is not proved" {
     assert r.verdict == .Unknown(.NothingToCheck)
 }
 
+test "covers alone are searched but are not called a proof" {
+    let net = counter(3, 5, 5)
+    net.properties = [nomi.Property { name: "at_top", kind: .Cover, cond: net.properties[1].cond }]
+    let r = prove(nomi.elaborate(move net)?)
+    assert r.covers[0].status == .Reached { cycle: 5 }
+    assert !r.is_proved()
+    assert r.text().starts_with("Nothing was proved")
+}
+
 test "a queue keeps its count, and breaks without its guard" {
     let good = prove(nomi.elaborate(shift_fifo(true))?)
     assert good.is_proved()
