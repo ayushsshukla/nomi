@@ -1,0 +1,264 @@
+/// Behaviour, cycle by cycle, using only `State`, `Frame`, `evaluate` and `State.advance`.
+namespace nomi.circuits
+
+test "both FIFOs behave like a queue" {
+    let depths: Vec<u64> = [2, 4, 8]
+    for d in depths {
+        let sync_bench = bench(sync_fifo(8, d))?
+        assert_like_queue(mut sync_bench, d)
+        let shift_bench = bench(shift_fifo(8, d))?
+        assert_like_queue(mut shift_bench, d)
+    }
+}
+
+test "a push while full is ignored, even with a pop" {
+    let b = bench(sync_fifo(8, 2))?
+    b.step([1, 0, 11])
+    b.step([1, 0, 22])
+    b.step([1, 1, 33])
+    assert b.out("full") == 1 && b.out("dout") == 11
+    b.step([0, 1, 0])
+    assert b.out("count") == 1 && b.out("dout") == 22
+    b.step([0, 0, 0])
+    assert b.out("empty") == 1
+}
+
+test "a pop while empty is ignored, even with a push" {
+    let b = bench(sync_fifo(8, 2))?
+    b.step([1, 1, 11])
+    b.step([0, 0, 0])
+    assert b.out("count") == 1 && b.out("dout") == 11
+}
+
+test "the real elaborator accepts every circuit" {
+    let widths: Vec<nomi.Width> = [1, 8, 64]
+    let depths: Vec<u64> = [2, 16, 256]
+    for w in widths {
+        for d in depths {
+            let _ = nomi.elaborate(sync_fifo_with_order_check(w, d))?
+            let _ = nomi.elaborate(shift_fifo(w, d))?
+            for bug in BUGS { let _ = nomi.elaborate(broken_fifo_with_order_check(w, d, bug))? }
+        }
+        let _ = nomi.elaborate(gray_counter(w))?
+        let _ = nomi.elaborate(handshake_slice(w))?
+    }
+    for n in 2..=8 { let _ = nomi.elaborate(rr_arbiter(n))? }
+}
+
+test "the order check holds on the good FIFO and is exercised" (seed: u64) {
+    let depths: Vec<u64> = [2, 4, 8]
+    for d in depths {
+        let b = bench(sync_fifo_with_order_check(8, d))?
+        let seen = false
+        let draws: u64 = seed + 1
+        for _ in 0..4000 {
+            b.step([random(mut draws, 2), random(mut draws, 2), random(mut draws, 256), random(mut draws, 2)])
+            assert b.broken() == ""
+            if b.holds("order_checked") { seen = true }
+        }
+        assert seen
+    }
+}
+
+test "each planted bug breaks the check that should see it" (seed: u64) {
+    let depths: Vec<u64> = [2, 4, 8]
+    for d in depths {
+        // With a pop in the same cycle the count stays in bounds, and the order breaks first.
+        let extra = first_break(broken_fifo_with_order_check(8, d, .PushWhenFull), 4, seed)?
+        assert extra == "count_in_bounds" || extra == "order_kept"
+        assert first_break(broken_fifo(8, d, .PushWhenFull), 3, seed)? == "count_in_bounds"
+        assert first_break(broken_fifo_with_order_check(8, d, .PointerWrapsEarly), 4, seed)? == "count_matches_pointers"
+        assert first_break(broken_fifo_with_order_check(8, d, .PushPopCountsUp), 4, seed)? == "count_matches_pointers"
+        // Its flags and counts stay right, so only the data gives it away.
+        assert first_break(broken_fifo_with_order_check(8, d, .WriteEnableDropped), 4, seed)? == "order_kept"
+        assert first_break(broken_fifo(8, d, .WriteEnableDropped), 3, seed)? == ""
+    }
+}
+
+test "each planted bug differs from the shift FIFO" {
+    for bug in BUGS { assert differs(broken_fifo(8, 4, bug), shift_fifo(8, 4))? }
+    assert !differs(sync_fifo(8, 4), shift_fifo(8, 4))?
+}
+
+test "the arbiter takes turns when everyone asks" {
+    for n in 2..=8 {
+        let b = bench(rr_arbiter(n))?
+        for i in 0..n * 2 {
+            b.step([(1u64 << n) - 1])
+            assert b.out("grant") == 1u64 << (i % n)
+            assert b.broken() == ""
+        }
+    }
+}
+
+test "the arbiter keeps its promises on random requests" {
+    for n in 2..=8 {
+        let b = bench(rr_arbiter(n))?
+        let seed: u64 = n
+        for _ in 0..2000 {
+            b.step([random(mut seed, 1u64 << n)])
+            assert b.broken() == ""
+        }
+    }
+}
+
+test "the arbiter skips requesters that are quiet" {
+    let b = bench(rr_arbiter(4))?
+    b.step([0b1010])
+    assert b.out("grant") == 0b0010
+    b.step([0b1010])
+    assert b.out("grant") == 0b1000
+    b.step([0])
+    assert b.out("grant") == 0
+    b.step([0b1010])
+    assert b.out("grant") == 0b0010
+}
+
+test "the Gray counter visits every code and wraps" {
+    let widths: Vec<nomi.Width> = [1, 2, 4]
+    for w in widths {
+        let b = bench(gray_counter(w))?
+        let period = nomi.mask(w) + 1
+        let seen: Set<u64> = Set.new()
+        for i in 0..period * 2 {
+            b.step([1])
+            assert b.broken() == ""
+            assert seen.insert(b.out("gray")) == (i < period)
+        }
+        assert b.out("gray") == ((period - 1) ^ ((period - 1) >> 1))
+        b.step([0])
+        assert b.out("gray") == 0
+        b.step([0])
+        assert b.out("gray") == 0 && b.broken() == ""
+    }
+}
+
+test "the handshake slice delivers every item once, in order" {
+    let b = bench(handshake_slice(8))?
+    let sent: Vec<u64> = []
+    let got: Vec<u64> = []
+    let seed: u64 = 3
+    for _ in 0..2000 {
+        let valid = random(mut seed, 2)
+        let data = random(mut seed, 256)
+        let ready = random(mut seed, 2)
+        b.step([valid, data, ready])
+        assert b.broken() == ""
+        if valid == 1 && b.out("in_ready") == 1 { sent.push(data) }
+        if ready == 1 && b.out("out_valid") == 1 { got.push(b.out("out_data")) }
+    }
+    assert got.len() > 500
+    assert sent.len() - got.len() <= 1
+    for i in 0..got.len() { assert got[i] == sent[i] }
+}
+
+/// A circuit being run. `frame` shows the latest cycle.
+priv struct Bench {
+    circuit: nomi.Circuit
+    state: nomi.State
+    frame: nomi.Frame
+    started: bool
+}
+
+priv fn bench(move net: nomi.Netlist) -> Bench fails { nomi.Faults } {
+    let circuit = nomi.elaborate(move net)?
+    let state = nomi.State.reset(circuit)
+    let frame = nomi.Frame.new(circuit)
+    Bench { circuit: move circuit, state: move state, frame: move frame, started: false }
+}
+
+/// Applies the clock edge of the cycle before, then shows a new cycle with these inputs.
+priv fn Bench.step(mut b: Bench, inputs: Vec<u64>) {
+    if b.started { b.state.advance(b.circuit, b.frame) }
+    b.started = true
+    nomi.evaluate(b.circuit, b.state, inputs.view_of(), mut b.frame)
+}
+
+priv fn Bench.out(b: Bench, name: str) -> u64 {
+    for o in b.circuit.netlist().outputs {
+        if o.name == name { return b.frame.get(o.node) }
+    }
+    assert false
+    0
+}
+
+/// Whether the property called `name` is 1 in this cycle.
+priv fn Bench.holds(b: Bench, name: str) -> bool {
+    for p in b.circuit.netlist().properties {
+        if p.name == name { return b.frame.get(p.cond) == 1 }
+    }
+    assert false
+    false
+}
+
+/// The name of the first check that is 0 in this cycle, or "".
+priv fn Bench.broken(b: Bench) -> str {
+    for p in b.circuit.netlist().properties {
+        if p.kind == .Check && b.frame.get(p.cond) == 0 { return p.name.clone() }
+    }
+    ""
+}
+
+/// A number below `limit`, which must be a power of two. The same seed gives the same numbers.
+priv fn random(mut seed: u64, limit: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    (seed >> 32) & (limit - 1)
+}
+
+priv fn assert_like_queue(mut b: Bench, depth: u64) {
+    let queue: Vec<u64> = []
+    let seed: u64 = depth
+    for cycle in 0..2000 {
+        // Lean towards pushing, then towards popping, so that it fills and empties.
+        let lean = (cycle / 50) % 2
+        let push = if random(mut seed, 4) == 0 { lean } else { 1 - lean }
+        let pop = if random(mut seed, 4) == 0 { 1 - lean } else { lean }
+        let din = random(mut seed, 256)
+        b.step([push, pop, din])
+        assert b.broken() == ""
+        let n = queue.len()
+        assert b.out("count") == n
+        assert b.out("full") == (if n == depth { 1 } else { 0 })
+        assert b.out("empty") == (if n == 0 { 1 } else { 0 })
+        if n > 0 { assert b.out("dout") == queue[0] }
+        let popped = pop == 1 && n > 0
+        let pushed = push == 1 && n < depth
+        if popped {
+            let rest: Vec<u64> = queue.slice(1, n)
+            queue = move rest
+        }
+        if pushed { queue.push(din) }
+    }
+}
+
+/// The first check that random inputs break, or "". `inputs` is how many inputs `net` has.
+priv fn first_break(move net: nomi.Netlist, inputs: u64, seed: u64) -> str fails { nomi.Faults } {
+    let b = bench(move net)?
+    let draws: u64 = seed + 1
+    for _ in 0..4000 {
+        let values: Vec<u64> = [random(mut draws, 2), random(mut draws, 2), random(mut draws, 256)]
+        if inputs == 4 { values.push(random(mut draws, 2)) }
+        b.step(values)
+        let name = b.broken()
+        if name != "" { return name }
+    }
+    ""
+}
+
+/// Whether the outputs of two FIFOs ever differ on the same random inputs.
+priv fn differs(move left: nomi.Netlist, move right: nomi.Netlist) -> bool fails { nomi.Faults } {
+    let l = bench(move left)?
+    let r = bench(move right)?
+    let seed: u64 = 9
+    for _ in 0..4000 {
+        let inputs: Vec<u64> = [random(mut seed, 2), random(mut seed, 2), random(mut seed, 256)]
+        l.step(inputs)
+        r.step(inputs)
+        if l.out("count") != r.out("count") || l.out("full") != r.out("full") { return true }
+        if l.out("empty") != r.out("empty") { return true }
+        if l.out("empty") == 0 && l.out("dout") != r.out("dout") { return true }
+    }
+    false
+}

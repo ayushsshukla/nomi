@@ -76,7 +76,7 @@ priv fn port_list(net: nomi.Netlist) -> str {
 
 priv fn width_of(net: nomi.Netlist, id: nomi.NodeId) -> u64 { net.node(id).width.to_u64() }
 
-/// The rules `elaborate` will enforce, apart from the search for loops.
+/// The main rules of `elaborate`, written a second time and apart from it, without the search for loops.
 priv fn assert_well_formed(net: nomi.Netlist) {
     let names: Set<str> = Set.new()
     for n in net.nodes {
