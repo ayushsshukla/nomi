@@ -1,0 +1,92 @@
+/// Draws a trace as text for a terminal.
+namespace nomi.emit
+
+/// One row per signal and one column per cycle. `signals` holds signal or output names, and an
+/// empty list shows every named one.
+///
+/// 1-bit signals are bars, up to 8 bits are decimal, and wider ones are hex with `0x`.
+/// `ascii` draws the bars with `#` and `_`.
+pub fn wave(c: nomi.Circuit, t: nomi.Trace, signals: [str], ascii: bool = false) -> str fails { nomi.NoSignal } {
+    draw(c.netlist(), t, signals, ascii)?
+}
+
+priv struct Row { name: str, width: nomi.Width, at: u64 }
+
+priv fn find_row(n: nomi.Netlist, name: str) -> Row fails { nomi.NoSignal } {
+    if n.find(name) is .Some(id) {
+        return Row { name: name.clone(), width: n.node(id).width, at: id.index.to_u64() }
+    }
+    for o in n.outputs {
+        if o.name == name { return Row { name: name.clone(), width: n.node(o.node).width, at: o.node.index.to_u64() } }
+    }
+    fail nomi.NoSignal { name: name.clone() }
+}
+
+priv fn all_rows(n: nomi.Netlist) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for i in 0..n.nodes.len() {
+        let node: view nomi.Node = n.nodes[i]
+        if !is_helper(node.name) { rows.push(Row { name: node.name.clone(), width: node.width, at: i }) }
+    }
+    for o in n.outputs {
+        let node = n.node(o.node)
+        if o.name == node.name { continue }
+        rows.push(Row { name: o.name.clone(), width: node.width, at: o.node.index.to_u64() })
+    }
+    rows
+}
+
+priv fn cell(value: u64, w: nomi.Width) -> str {
+    if w <= 8 { return "$value" }
+    let out = std.text.Builder.new()
+    out.push_str("0x")
+    push_short_hex(mut out, value)
+    out.finish()
+}
+
+/// How many characters `s` has. Names are not always ASCII.
+priv fn columns(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    count
+}
+
+priv fn push_padded(mut out: std.text.Builder, s: str, to: u64) {
+    out.push_str(s)
+    for _ in columns(s)..to { out.push_byte(' ') }
+}
+
+priv fn draw(n: nomi.Netlist, t: nomi.Trace, signals: [str], ascii: bool) -> str fails { nomi.NoSignal } {
+    let rows = if signals.is_empty() { all_rows(n) } else { [] }
+    for name in signals { rows.push(find_row(n, name)?) }
+
+    let label: u64 = 5
+    let size: u64 = std.num.max(3, "${t.cycles.len()}".len())
+    for r in rows {
+        label = std.num.max(label, columns(r.name))
+        if r.width == 1 { continue }
+        for cycle in t.cycles { size = std.num.max(size, cell(cycle[r.at], r.width).len()) }
+    }
+    label += 3
+    size += 1
+
+    let high = if ascii { "#" } else { "▆" }
+    let low = if ascii { "_" } else { "▁" }
+    let out = std.text.Builder.new()
+    push_padded(mut out, "cycle", label)
+    for i in 0..t.cycles.len() { push_padded(mut out, "$i", if i + 1 < t.cycles.len() { size } else { 0 }) }
+    out.push_byte('\n')
+    for r in rows {
+        push_padded(mut out, r.name, label)
+        for i in 0..t.cycles.len() {
+            let value = t.cycles[i][r.at]
+            if r.width == 1 {
+                out.push_str(std.text.repeat(if value == 1 { high } else { low }, size))
+            } else {
+                push_padded(mut out, cell(value, r.width), if i + 1 < t.cycles.len() { size } else { 0 })
+            }
+        }
+        out.push_byte('\n')
+    }
+    out.finish()
+}

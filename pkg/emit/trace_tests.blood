@@ -1,0 +1,83 @@
+namespace nomi.emit
+
+/// Four cycles that start with the count at 14, by way of the real simulator.
+priv fn counter_trace() -> nomi.Trace fails { nomi.Faults, nomi.NoSignal, nomi.OutOfRange, nomi.Violation } {
+    let s = nomi.Sim.new(nomi.elaborate(counter())?)
+    s.record(false)
+    s.set("en", 1)?
+    for _ in 0..14 { s.step()? }
+    s.record(true)
+    for cycle in 0..4 {
+        s.set("en", if cycle < 2 { 1 } else { 0 })?
+        s.step()?
+    }
+    s.trace().to_owned()
+}
+
+test "a VCD file records only the changes" {
+    expect_text(vcd(nomi.elaborate(counter())?, counter_trace()?), r#"
+$timescale 1ns $end
+$scope module counter $end
+$var wire 1 ! en $end
+$var reg 4 " count [3:0] $end
+$var wire 4 # q [3:0] $end
+$var wire 1 $ full $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+1!
+b1110 "
+b1110 #
+0$
+$end
+#1
+b1111 "
+b1111 #
+1$
+#2
+0!
+b0 "
+b0 #
+0$
+#4
+"#)
+}
+
+test "VCD codes stay unique past one character" {
+    let seen: Set<str> = Set.new()
+    for i in 0..20000 { assert seen.insert(var_code(i)) }
+    assert var_code(93) == "~"
+    assert var_code(94) == "!!"
+}
+
+test "a waveform lines up under the cycle numbers" {
+    expect_text(wave(nomi.elaborate(counter())?, counter_trace()?, ["en", "count", "full"], false)?, r#"
+cycle   0   1   2   3
+en      ▆▆▆▆▆▆▆▆▁▁▁▁▁▁▁▁
+count   14  15  0   0
+full    ▁▁▁▁▆▆▆▆▁▁▁▁▁▁▁▁
+"#)
+    let plain = wave(nomi.elaborate(counter())?, counter_trace()?, [], true)?
+    assert plain.lines()[1] == "en      ########________"
+    assert plain.lines().len() == 5
+}
+
+test "wide values are hex and set the column width" {
+    let b = nomi.Builder.new("wide")
+    let address = b.input("address", 32)
+    b.output("out", address)
+    let t = nomi.Trace { cycles: [[0x8000_0000], [0x1f]] }
+    expect_text(wave(nomi.elaborate(b.finish())?, t, ["address", "out"], true)?, r#"
+cycle     0          1
+address   0x80000000 0x1f
+out       0x80000000 0x1f
+"#)
+}
+
+test "a waveform names a signal it cannot find" {
+    let c = nomi.elaborate(counter())?
+    let t = counter_trace()?
+    let missing = wave(c, t, ["nope"]) catch { nomi.NoSignal { name } => name }
+    assert missing == "nope"
+}

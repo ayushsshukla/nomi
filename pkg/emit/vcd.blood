@@ -1,0 +1,93 @@
+/// Writes a trace as a VCD file, which waveform viewers can open.
+namespace nomi.emit
+
+/// Every named signal and output of `t`, one cycle per nanosecond. Names match `verilog`.
+pub fn vcd(c: nomi.Circuit, t: nomi.Trace) -> str { write_vcd(c.netlist(), t) }
+
+/// One recorded variable.
+priv struct Var {
+    name: str
+    kind: str
+    width: nomi.Width
+    /// Its position in a trace cycle.
+    at: u64
+    code: str
+}
+
+/// The short code VCD uses for variable `i`: the printable characters as digits, lowest first.
+priv fn var_code(i: u64) -> str {
+    let first: u8 = '!'
+    let out = ""
+    let left = i
+    loop {
+        out.push_byte(first + (left % 94).to_u8())
+        if left < 94 { break }
+        left = left / 94 - 1
+    }
+    out
+}
+
+priv fn vars_of(n: nomi.Netlist) -> Vec<Var> {
+    let names = name_all(n)
+    let vars: Vec<Var> = []
+    for i in 0..n.nodes.len() {
+        let node: view nomi.Node = n.nodes[i]
+        if is_helper(node.name) || names.is_port[i] { continue }
+        let kind = if node.op is .Reg { .. } { "reg" } else { "wire" }
+        vars.push(Var { name: names.nodes[i].clone(), kind, width: node.width, at: i, code: var_code(vars.len()) })
+    }
+    for i in 0..n.outputs.len() {
+        let at = n.outputs[i].node.index.to_u64()
+        let width = n.nodes[at].width
+        vars.push(Var { name: names.outputs[i].clone(), kind: "wire", width, at, code: var_code(vars.len()) })
+    }
+    vars
+}
+
+priv fn write_change(mut out: std.text.Builder, v: Var, value: u64) {
+    if v.width == 1 {
+        out.push_line("${value & 1}${v.code}")
+        return
+    }
+    out.push_byte('b')
+    let top = v.width.to_u64()
+    // Leading zeros may be left out.
+    while top > 1 && (value >> (top - 1)) & 1 == 0 { top -= 1 }
+    while top > 0 {
+        top -= 1
+        out.push_u64((value >> top) & 1)
+    }
+    out.push_line(" ${v.code}")
+}
+
+priv fn write_vcd(n: nomi.Netlist, t: nomi.Trace) -> str {
+    let vars = vars_of(n)
+    let out = std.text.Builder.new()
+    out.push_line("$$timescale 1ns $$end")
+    out.push_line("$$scope module ${name_all(n).module} $$end")
+    for v in vars {
+        let bits = if v.width == 1 { "" } else { " [${v.width.to_u64() - 1}:0]" }
+        out.push_line("$$var ${v.kind} ${v.width.to_u64()} ${v.code} ${v.name}$bits $$end")
+    }
+    out.push_line("$$upscope $$end\n$$enddefinitions $$end")
+    if t.cycles.is_empty() { return out.finish() }
+
+    out.push_line("#0\n$$dumpvars")
+    for v in vars { write_change(mut out, v, t.cycles[0][v.at]) }
+    out.push_line("$$end")
+    for cycle in 1..t.cycles.len() {
+        let stamped = false
+        for v in vars {
+            let now = t.cycles[cycle][v.at]
+            if now == t.cycles[cycle - 1][v.at] { continue }
+            if !stamped {
+                out.push_line("#$cycle")
+                stamped = true
+            }
+            write_change(mut out, v, now)
+        }
+    }
+    // The end time gives the last cycle its full length.
+    out.push_line("#${t.cycles.len()}")
+    out.finish()
+}
