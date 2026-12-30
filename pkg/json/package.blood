@@ -1,0 +1,7 @@
+/// `nomi.json`: circuits as JSON text, with names instead of numbers for every reference.
+Package {
+    name: "nomi.json"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "nomi" }]
+}

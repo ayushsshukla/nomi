@@ -1,0 +1,95 @@
+/// Reads the JSON form and keeps going after a mistake, so that all of them come back together.
+namespace nomi.json
+
+/// Reads the text of a circuit without looking at what its names refer to.
+pub fn parse(text: str) -> Doc fails { Mistakes } {
+    let bad: Vec<Mistake> = []
+    let doc = Doc { name: "", signals: [] }
+    let seen: Vec<str> = []
+    // A first pass finds broken JSON, so that the walk below only meets valid text.
+    let _ = std.json.Doc.parse(text) catch {
+        e => fail Mistakes { list: [Mistake { code: .BadJson, path: "", expected: e.expected.clone(), actual: "byte ${e.at}" }] }
+    }
+    let c = std.json.Cursor.new(text)
+    try {
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if seen.contains(key) {
+                bad.push(Mistake { code: .RepeatedField, path: key.clone() })
+                continue
+            }
+            seen.push(key.clone())
+            let at: str = key.clone()
+            match key {
+                "format" => {
+                    let v = f.value.decode<std.json.Value>()?
+                    if v.as_u64() != .Some(FORMAT.to_u64()) {
+                        bad.push(Mistake { code: .BadFormat, path: at, expected: "$FORMAT", actual: v.encode() })
+                    }
+                }
+                "name" => match try f.value.as_str() {
+                    .Ok(s) => { doc.name = s }
+                    .Err(_) => bad.push(Mistake { code: .BadValue, path: at, expected: "str" })
+                }
+                "signals" => { doc.signals = items<Signal>(f.value, at, mut bad)? }
+                "memories" => { doc.memories = items<Memory>(f.value, at, mut bad)? }
+                "outputs" => { doc.outputs = items<OutputPort>(f.value, at, mut bad)? }
+                "properties" => { doc.properties = items<PropertyDef>(f.value, at, mut bad)? }
+                _ => bad.push(Mistake { code: .UnknownField, path: at })
+            }
+        }
+    } catch {
+        e => bad.push(Mistake { code: .BadValue, path: "", expected: "a circuit object", actual: "byte ${e.at}" })
+    }
+    if bad.is_empty() || !seen.is_empty() {
+        for need in ["name", "signals"] {
+            if !seen.contains(need) { bad.push(Mistake { code: .MissingField, path: need.clone() }) }
+        }
+    }
+    if !bad.is_empty() { fail Mistakes { list: move bad } }
+    doc
+}
+
+/// Reads each item on its own. An item that does not fit is reported and left out.
+priv fn items<T: std.Json>(list: std.json.Cursor, path: str, mut bad: Vec<Mistake>) -> Vec<T> fails { std.json.Bad } {
+    let out: Vec<T> = []
+    if list.kind()? != .Array {
+        bad.push(Mistake { code: .BadValue, path: path.clone(), expected: "a list" })
+        return out
+    }
+    let i: u64 = 0
+    let walk = list
+    while walk.next_elem()? is .Some(e) {
+        match try e.decode<T>() {
+            .Ok(x) => out.push(x)
+            .Err(b) => bad.push(item_mistake(e, b, "$path[$i]"))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Explains why one item was refused, with the item's name when it has one.
+priv fn item_mistake(e: std.json.Cursor, b: std.json.Bad, path: str) -> Mistake {
+    let name = e.str_or("name", "") ?? ""
+    let .Some(field) = b.field else {
+        return Mistake { code: .BadValue, path: path.clone(), at: name, expected: "an object" }
+    }
+    let full = "$path.$field"
+    if b.expected == "a known field" { return Mistake { code: .UnknownField, path: full, at: name } }
+    if b.expected == "a unique field" { return Mistake { code: .RepeatedField, path: full, at: name } }
+    if b.found is .Missing { return Mistake { code: .MissingField, path: full, at: name, expected: b.expected.clone() } }
+    let actual = shown(e, field)
+    if field == "op" { return Mistake { code: .UnknownOp, path: full, at: name, actual } }
+    Mistake { code: .BadValue, path: full, at: name, expected: b.expected.clone(), actual }
+}
+
+/// The start of a field's JSON, for an error message.
+priv fn shown(e: std.json.Cursor, field: str) -> str {
+    let text = try {
+        if e.opt_field(field)? is .Some(c) { c.decode<std.json.Value>()?.encode() } else { "" }
+    } catch { std.json.Bad { .. } => "?" }
+    if text.len() <= 40 { return text }
+    let cut = text.floor_char_boundary(40)
+    "${text[0..cut]}..."
+}

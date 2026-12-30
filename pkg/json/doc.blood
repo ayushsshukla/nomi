@@ -1,0 +1,181 @@
+/// The JSON form of a circuit. Signals refer to each other by name.
+namespace nomi.json
+
+/// The format written in the `format` field.
+pub const FORMAT: u32 = 1
+
+/// What a signal computes. The names are part of the format.
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum OpName {
+    Input, Const, Reg, Read
+    Not, Neg, AndAll, OrAll, XorAll
+    And, Or, Xor, Add, Sub, Mul, Eq, Ne, Ltu, Lts, Geu, Ges, Shl, Shru, Shrs
+    Slice, Concat, Mux, Zext, Sext
+}
+
+/// One signal. `op` decides which of the other fields are needed.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Signal {
+    pub name: str
+    pub width: u64
+    pub op: OpName
+    /// const: the value.
+    @std.Json(omit_empty: true)
+    pub value: Option<Num> = .None
+    /// reg: the value after reset, 0 when left out.
+    @std.Json(omit_empty: true)
+    pub reset: Option<Num> = .None
+    /// reg: the signal taken on each clock edge.
+    @std.Json(omit_empty: true)
+    pub next: Option<str> = .None
+    /// reg: the 1-bit signal that allows the change. Always, when left out.
+    @std.Json(omit_empty: true)
+    pub en: Option<str> = .None
+    /// read: the memory.
+    @std.Json(omit_empty: true)
+    pub mem: Option<str> = .None
+    /// read: the address signal.
+    @std.Json(omit_empty: true)
+    pub addr: Option<str> = .None
+    /// The first operand. For concat it is the high part.
+    @std.Json(omit_empty: true)
+    pub a: Option<str> = .None
+    /// The second operand. For concat it is the low part, and for shifts the amount.
+    @std.Json(omit_empty: true)
+    pub b: Option<str> = .None
+    /// slice: the top bit, included.
+    @std.Json(omit_empty: true)
+    pub hi: Option<u64> = .None
+    /// slice: the bottom bit, included.
+    @std.Json(omit_empty: true)
+    pub lo: Option<u64> = .None
+    /// mux: the 1-bit choice.
+    @std.Json(omit_empty: true)
+    pub sel: Option<str> = .None
+    /// mux: the result when `sel` is 1.
+    @std.Json(omit_empty: true)
+    pub yes: Option<str> = .None
+    /// mux: the result when `sel` is 0.
+    @std.Json(omit_empty: true)
+    pub no: Option<str> = .None
+}
+
+/// A memory's write port: `data` is stored at `addr` on clock edges where `en` is 1.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct WritePort {
+    pub en: str
+    pub addr: str
+    pub data: str
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Memory {
+    pub name: str
+    pub width: u64
+    pub depth: Num
+    /// The first words after reset. The rest start at 0.
+    @std.Json(omit_empty: true)
+    pub init: Vec<Num> = []
+    @std.Json(omit_empty: true)
+    pub write: Option<WritePort> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct OutputPort {
+    pub name: str
+    pub signal: str
+    /// When set, the output means something only while this signal is 1.
+    @std.Json(omit_empty: true)
+    pub valid_when: Option<str> = .None
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { Check, Assume, Cover }
+
+/// A 1-bit condition: `check` must always hold, `assume` limits the inputs, `cover` must be reachable.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct PropertyDef {
+    pub name: str
+    pub kind: Kind
+    pub signal: str
+}
+
+/// A whole circuit. Lists keep their order, so writing the same circuit gives the same text.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Doc {
+    pub format: u32 = 1
+    pub name: str
+    pub signals: Vec<Signal>
+    @std.Json(omit_empty: true)
+    pub memories: Vec<Memory> = []
+    @std.Json(omit_empty: true)
+    pub outputs: Vec<OutputPort> = []
+    @std.Json(omit_empty: true)
+    pub properties: Vec<PropertyDef> = []
+}
+
+/// A field that names a signal or a memory.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum RefField { Next, En, Mem, Addr, A, B, Sel, Yes, No, Data, Signal, ValidWhen }
+
+/// The field's name in JSON.
+pub fn RefField.text(f: RefField) -> str {
+    match f {
+        .Next => "next"
+        .En => "en"
+        .Mem => "mem"
+        .Addr => "addr"
+        .A => "a"
+        .B => "b"
+        .Sel => "sel"
+        .Yes => "yes"
+        .No => "no"
+        .Data => "data"
+        .Signal => "signal"
+        .ValidWhen => "valid_when"
+    }
+}
+
+/// The name written in one of the signal's reference fields.
+pub fn Signal.ref(s: Signal, f: RefField) -> Option<str> {
+    match f {
+        .Next => s.next.clone()
+        .En => s.en.clone()
+        .Mem => s.mem.clone()
+        .Addr => s.addr.clone()
+        .A => s.a.clone()
+        .B => s.b.clone()
+        .Sel => s.sel.clone()
+        .Yes => s.yes.clone()
+        .No => s.no.clone()
+        .Data | .Signal | .ValidWhen => .None
+    }
+}
+
+/// Points one of the signal's reference fields at another name.
+pub fn Signal.set_ref(mut s: Signal, f: RefField, move to: Option<str>) {
+    match f {
+        .Next => { s.next = move to }
+        .En => { s.en = move to }
+        .Mem => { s.mem = move to }
+        .Addr => { s.addr = move to }
+        .A => { s.a = move to }
+        .B => { s.b = move to }
+        .Sel => { s.sel = move to }
+        .Yes => { s.yes = move to }
+        .No => { s.no = move to }
+        .Data | .Signal | .ValidWhen => {}
+    }
+}
+
+/// The fields of a signal that can name something, in the order they are written.
+pub const SIGNAL_REFS: [RefField; 9] = [.Next, .En, .Mem, .Addr, .A, .B, .Sel, .Yes, .No]

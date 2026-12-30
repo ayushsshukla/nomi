@@ -1,0 +1,368 @@
+/// Turns the JSON form into a netlist and back.
+namespace nomi.json
+
+/// Names of signals and memories, each with its position. The first of two equal names wins,
+/// and `nomi.elaborate` reports the second.
+priv struct Names {
+    signals: std.BTreeMap<str, u32>
+    memories: std.BTreeMap<str, u32>
+    // Every signal name in order, for finding a near miss.
+    all: Vec<str>
+    all_mems: Vec<str>
+}
+
+priv fn names_of(d: Doc) -> Names {
+    let n = Names { signals: std.BTreeMap.new(), memories: std.BTreeMap.new(), all: [], all_mems: [] }
+    for i in 0..d.signals.len() {
+        let name = d.signals[i].name.clone()
+        n.all.push(name.clone())
+        if !n.signals.contains(name) { n.signals.insert(move name, i.to_u32()) }
+    }
+    for i in 0..d.memories.len() {
+        let name = d.memories[i].name.clone()
+        n.all_mems.push(name.clone())
+        if !n.memories.contains(name) { n.memories.insert(move name, i.to_u32()) }
+    }
+    n
+}
+
+/// Where a mistake is: the item's name, and its place in the text.
+priv struct Place { at: str, path: str }
+
+/// Looks up a signal. A miss is reported and gives node 0, which is never used.
+priv fn signal_id(n: Names, name: str, p: Place, field: str, mut bad: Vec<Mistake>) -> nomi.NodeId {
+    if n.signals.get_cloned(name) is .Some(i) { return nomi.NodeId { index: i } }
+    bad.push(Mistake {
+        code: .UnknownSignal, path: "${p.path}.$field", at: p.at.clone(), actual: name.clone(), near: nearest(name, n.all),
+    })
+    nomi.NodeId { index: 0 }
+}
+
+/// A reference that must be there.
+priv fn needed(n: Names, s: Signal, f: RefField, p: Place, mut bad: Vec<Mistake>) -> nomi.NodeId {
+    if s.ref(f) is .Some(name) { return signal_id(n, name, p, f.text(), mut bad) }
+    missing(p, f.text(), "a signal name", mut bad)
+    nomi.NodeId { index: 0 }
+}
+
+priv fn optional(n: Names, name: Option<str>, p: Place, field: str, mut bad: Vec<Mistake>) -> Option<nomi.NodeId> {
+    let .Some(x) = name else { return .None }
+    .Some(signal_id(n, x, p, field, mut bad))
+}
+
+priv fn missing(p: Place, field: str, expected: str, mut bad: Vec<Mistake>) {
+    bad.push(Mistake { code: .MissingField, path: "${p.path}.$field", at: p.at.clone(), expected: expected.clone() })
+}
+
+priv fn width_of(w: u64, p: Place, mut bad: Vec<Mistake>) -> nomi.Width {
+    if w >= 1 && w <= 64 { return nomi.Width(w.to_u8()) }
+    bad.push(Mistake { code: .BadWidth, path: "${p.path}.width", at: p.at.clone(), expected: "1 to 64", actual: "$w" })
+    nomi.Width(1)
+}
+
+priv fn slice_end(v: Option<u64>, p: Place, field: str, mut bad: Vec<Mistake>) -> u8 {
+    let .Some(x) = v else {
+        missing(p, field, "a bit position", mut bad)
+        return 0
+    }
+    if x < 64 { return x.to_u8() }
+    bad.push(Mistake { code: .BadValue, path: "${p.path}.$field", at: p.at.clone(), expected: "0 to 63", actual: "$x" })
+    0
+}
+
+/// The reference fields an `op` may have.
+pub fn OpName.refs(op: OpName) -> Vec<RefField> {
+    match op {
+        .Input | .Const => []
+        .Reg => [.Next, .En]
+        .Read => [.Mem, .Addr]
+        .Not | .Neg | .AndAll | .OrAll | .XorAll | .Slice | .Zext | .Sext => [.A]
+        .Mux => [.Sel, .Yes, .No]
+        _ => [.A, .B]
+    }
+}
+
+/// Reports every field that `s` has and its `op` does not use.
+priv fn check_fields(s: Signal, p: Place, mut bad: Vec<Mistake>) {
+    let extra: Vec<str> = []
+    if s.value is .Some(_) && s.op != .Const { extra.push("value") }
+    if s.reset is .Some(_) && s.op != .Reg { extra.push("reset") }
+    let used = s.op.refs()
+    for f in SIGNAL_REFS {
+        if s.ref(f) is .Some(_) && !used.contains(f) { extra.push(f.text()) }
+    }
+    if s.hi is .Some(_) && s.op != .Slice { extra.push("hi") }
+    if s.lo is .Some(_) && s.op != .Slice { extra.push("lo") }
+    for f in extra { bad.push(Mistake { code: .UnknownField, path: "${p.path}.$f", at: p.at.clone() }) }
+}
+
+priv fn unary_of(op: OpName) -> Option<nomi.UnaryOp> {
+    match op {
+        .Not => .Some(.Not)
+        .Neg => .Some(.Neg)
+        .AndAll => .Some(.AndAll)
+        .OrAll => .Some(.OrAll)
+        .XorAll => .Some(.XorAll)
+        _ => .None
+    }
+}
+
+priv fn binary_of(op: OpName) -> Option<nomi.BinaryOp> {
+    match op {
+        .And => .Some(.And)
+        .Or => .Some(.Or)
+        .Xor => .Some(.Xor)
+        .Add => .Some(.Add)
+        .Sub => .Some(.Sub)
+        .Mul => .Some(.Mul)
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Ltu => .Some(.LtU)
+        .Lts => .Some(.LtS)
+        .Geu => .Some(.GeU)
+        .Ges => .Some(.GeS)
+        .Shl => .Some(.Shl)
+        .Shru => .Some(.ShrU)
+        .Shrs => .Some(.ShrS)
+        _ => .None
+    }
+}
+
+priv fn op_of(n: Names, s: Signal, p: Place, mut bad: Vec<Mistake>) -> nomi.Op {
+    if unary_of(s.op) is .Some(op) { return .Unary { op, a: needed(n, s, .A, p, mut bad) } }
+    if binary_of(s.op) is .Some(op) {
+        let a = needed(n, s, .A, p, mut bad)
+        let b = needed(n, s, .B, p, mut bad)
+        return .Binary { op, a, b }
+    }
+    match s.op {
+        .Const => {
+            if s.value is .None { missing(p, "value", "a number", mut bad) }
+            .Const((s.value ?? Num { value: 0 }).value)
+        }
+        .Reg => {
+            let next = optional(n, s.next, p, "next", mut bad)
+            let en = optional(n, s.en, p, "en", mut bad)
+            .Reg { reset: (s.reset ?? Num { value: 0 }).value, next, en }
+        }
+        .Read => {
+            let mem: u32 = 0
+            if s.mem is .Some(name) {
+                if n.memories.get_cloned(name) is .Some(i) { mem = i } else {
+                    let near = nearest(name, n.all_mems)
+                    bad.push(Mistake { code: .UnknownMemory, path: "${p.path}.mem", at: p.at.clone(), actual: name.clone(), near })
+                }
+            } else {
+                missing(p, "mem", "a memory name", mut bad)
+            }
+            .Read { mem: nomi.MemId { index: mem }, addr: needed(n, s, .Addr, p, mut bad) }
+        }
+        .Slice => {
+            let a = needed(n, s, .A, p, mut bad)
+            let hi = slice_end(s.hi, p, "hi", mut bad)
+            let lo = slice_end(s.lo, p, "lo", mut bad)
+            .Slice { a, hi, lo }
+        }
+        .Concat => {
+            let hi = needed(n, s, .A, p, mut bad)
+            let lo = needed(n, s, .B, p, mut bad)
+            .Concat { hi, lo }
+        }
+        .Mux => {
+            let sel = needed(n, s, .Sel, p, mut bad)
+            let yes = needed(n, s, .Yes, p, mut bad)
+            let no = needed(n, s, .No, p, mut bad)
+            .Mux { sel, yes, no }
+        }
+        .Zext => .Zext(needed(n, s, .A, p, mut bad))
+        .Sext => .Sext(needed(n, s, .A, p, mut bad))
+        _ => .Input
+    }
+}
+
+priv fn mem_of(n: Names, m: Memory, p: Place, mut bad: Vec<Mistake>) -> nomi.Mem {
+    let width = width_of(m.width, p, mut bad)
+    let write: Option<nomi.Write> = .None
+    if m.write is .Some(w) {
+        let en = signal_id(n, w.en, p, "write.en", mut bad)
+        let addr = signal_id(n, w.addr, p, "write.addr", mut bad)
+        let data = signal_id(n, w.data, p, "write.data", mut bad)
+        write = .Some(nomi.Write { en, addr, data })
+    }
+    nomi.Mem { name: m.name.clone(), width, depth: m.depth.value, init: [x.value for x in m.init], write }
+}
+
+/// Resolves every name. The result still has to pass `nomi.elaborate`.
+pub fn to_netlist(d: Doc) -> nomi.Netlist fails { Mistakes } {
+    let bad: Vec<Mistake> = []
+    let n = names_of(d)
+    let net = nomi.Netlist { name: d.name.clone(), nodes: [], mems: [], outputs: [], properties: [] }
+    if d.format != FORMAT { bad.push(Mistake { code: .BadFormat, path: "format", expected: "$FORMAT", actual: "${d.format}" }) }
+    for i in 0..d.signals.len() {
+        let name = d.signals[i].name.clone()
+        let p = Place { at: name.clone(), path: "signals[$i]" }
+        if name.is_empty() { missing(p, "name", "a name", mut bad) }
+        let width = width_of(d.signals[i].width, p, mut bad)
+        check_fields(d.signals[i], p, mut bad)
+        let op = op_of(n, d.signals[i], p, mut bad)
+        net.nodes.push(nomi.Node { name, width, op })
+    }
+    for i in 0..d.memories.len() {
+        let p = Place { at: d.memories[i].name.clone(), path: "memories[$i]" }
+        if p.at.is_empty() { missing(p, "name", "a name", mut bad) }
+        net.mems.push(mem_of(n, d.memories[i], p, mut bad))
+    }
+    for i in 0..d.outputs.len() {
+        let name = d.outputs[i].name.clone()
+        let p = Place { at: name.clone(), path: "outputs[$i]" }
+        let node = signal_id(n, d.outputs[i].signal, p, "signal", mut bad)
+        let valid_when = optional(n, d.outputs[i].valid_when, p, "valid_when", mut bad)
+        net.outputs.push(nomi.Output { name, node, valid_when })
+    }
+    for i in 0..d.properties.len() {
+        let name = d.properties[i].name.clone()
+        let p = Place { at: name.clone(), path: "properties[$i]" }
+        let cond = signal_id(n, d.properties[i].signal, p, "signal", mut bad)
+        let kind: nomi.PropertyKind = match d.properties[i].kind {
+            .Check => .Check
+            .Assume => .Assume
+            .Cover => .Cover
+        }
+        net.properties.push(nomi.Property { name, kind, cond })
+    }
+    if !bad.is_empty() { fail Mistakes { list: move bad } }
+    net
+}
+
+/// The name behind an id. An id that points nowhere gives `?7`, which does not read back.
+priv fn name_of(net: nomi.Netlist, id: nomi.NodeId) -> str {
+    let i = id.index.to_u64()
+    if i < net.nodes.len() { net.nodes[i].name.clone() } else { "?$i" }
+}
+
+priv fn mem_name(net: nomi.Netlist, id: nomi.MemId) -> str {
+    let i = id.index.to_u64()
+    if i < net.mems.len() { net.mems[i].name.clone() } else { "?$i" }
+}
+
+priv fn unary_name(op: nomi.UnaryOp) -> OpName {
+    match op {
+        .Not => .Not
+        .Neg => .Neg
+        .AndAll => .AndAll
+        .OrAll => .OrAll
+        .XorAll => .XorAll
+    }
+}
+
+priv fn binary_name(op: nomi.BinaryOp) -> OpName {
+    match op {
+        .And => .And
+        .Or => .Or
+        .Xor => .Xor
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Eq => .Eq
+        .Ne => .Ne
+        .LtU => .Ltu
+        .LtS => .Lts
+        .GeU => .Geu
+        .GeS => .Ges
+        .Shl => .Shl
+        .ShrU => .Shru
+        .ShrS => .Shrs
+    }
+}
+
+/// One node in the JSON form.
+pub fn signal_of(net: nomi.Netlist, id: nomi.NodeId) -> Signal {
+    let i = id.index.to_u64()
+    let s = Signal { name: net.nodes[i].name.clone(), width: net.nodes[i].width.to_u64(), op: .Input }
+    match net.nodes[i].op {
+        .Input => {}
+        .Const { value } => {
+            s.op = .Const
+            s.value = .Some(Num { value })
+        }
+        .Reg { reset, next, en } => {
+            s.op = .Reg
+            s.reset = .Some(Num { value: reset })
+            if next is .Some(x) { s.next = .Some(name_of(net, x)) }
+            if en is .Some(x) { s.en = .Some(name_of(net, x)) }
+        }
+        .Read { mem, addr } => {
+            s.op = .Read
+            s.mem = .Some(mem_name(net, mem))
+            s.addr = .Some(name_of(net, addr))
+        }
+        .Unary { op, a } => {
+            s.op = unary_name(op)
+            s.a = .Some(name_of(net, a))
+        }
+        .Binary { op, a, b } => {
+            s.op = binary_name(op)
+            s.a = .Some(name_of(net, a))
+            s.b = .Some(name_of(net, b))
+        }
+        .Slice { a, hi, lo } => {
+            s.op = .Slice
+            s.a = .Some(name_of(net, a))
+            s.hi = .Some(hi.to_u64())
+            s.lo = .Some(lo.to_u64())
+        }
+        .Concat { hi, lo } => {
+            s.op = .Concat
+            s.a = .Some(name_of(net, hi))
+            s.b = .Some(name_of(net, lo))
+        }
+        .Mux { sel, yes, no } => {
+            s.op = .Mux
+            s.sel = .Some(name_of(net, sel))
+            s.yes = .Some(name_of(net, yes))
+            s.no = .Some(name_of(net, no))
+        }
+        .Zext(a) => {
+            s.op = .Zext
+            s.a = .Some(name_of(net, a))
+        }
+        .Sext(a) => {
+            s.op = .Sext
+            s.a = .Some(name_of(net, a))
+        }
+    }
+    s
+}
+
+/// The JSON form of a netlist. Two signals with one name do not read back as two references.
+pub fn from_netlist(net: nomi.Netlist) -> Doc {
+    let d = Doc { name: net.name.clone(), signals: [] }
+    for i in 0..net.nodes.len() { d.signals.push(signal_of(net, nomi.NodeId { index: i.to_u32() })) }
+    for m in net.mems {
+        let write: Option<WritePort> = .None
+        if m.write is .Some(w) {
+            write = .Some(WritePort { en: name_of(net, w.en), addr: name_of(net, w.addr), data: name_of(net, w.data) })
+        }
+        let init: Vec<Num> = [Num { value: x } for x in m.init]
+        d.memories.push(Memory { name: m.name.clone(), width: m.width.to_u64(), depth: Num { value: m.depth }, init, write })
+    }
+    for o in net.outputs {
+        let valid_when: Option<str> = if o.valid_when is .Some(v) { .Some(name_of(net, v)) } else { .None }
+        d.outputs.push(OutputPort { name: o.name.clone(), signal: name_of(net, o.node), valid_when })
+    }
+    for p in net.properties {
+        let kind: Kind = match p.kind {
+            .Check => .Check
+            .Assume => .Assume
+            .Cover => .Cover
+        }
+        d.properties.push(PropertyDef { name: p.name.clone(), kind, signal: name_of(net, p.cond) })
+    }
+    d
+}
+
+/// Writes a netlist as one line of JSON.
+pub fn encode(net: nomi.Netlist) -> str { std.json.encode(from_netlist(net)) }
+
+/// Reads a netlist and reports every mistake. The result still has to pass `nomi.elaborate`.
+pub fn decode(text: str) -> nomi.Netlist fails { Mistakes } { to_netlist(parse(text)?)? }

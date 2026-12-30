@@ -1,0 +1,64 @@
+/// Whole numbers that survive JSON readers which only keep 53 bits.
+namespace nomi.json
+
+/// The largest number written as a plain JSON number: 2^53 - 1.
+const MAX_PLAIN: u64 = 9_007_199_254_740_991
+
+/// A 64-bit value. It is written as a number up to 2^53 - 1 and as a string such as "0xff" above that.
+/// Both forms are read for any value.
+@derive(Copy, Eq)
+pub struct Num { pub value: u64 }
+
+/// The digits of `v`: decimal up to 2^53 - 1, and hex above it.
+pub fn digits(v: u64) -> str {
+    if v <= MAX_PLAIN { return "$v" }
+    let out = "0x"
+    let gap: u64 = 64
+    while gap > 0 {
+        gap -= 4
+        let nibble = (v >> gap) & 15
+        if out.len() > 2 || nibble != 0 { out.push("0123456789abcdef"[nibble..nibble + 1]) }
+    }
+    out
+}
+
+/// Reads decimal digits, or hex digits after `0x`. An underscore may separate digits.
+pub fn parse_num(text: str) -> Option<u64> {
+    let hex = text.starts_with("0x") || text.starts_with("0X")
+    let base: u64 = if hex { 16 } else { 10 }
+    let v: u64 = 0
+    let seen = false
+    let from: u64 = if hex { 2 } else { 0 }
+    for i in from..text.len() {
+        if text.byte(i) == '_' { continue }
+        let .Some(d) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        let digit = d.to_u64()
+        if digit >= base || v > (std.u64.MAX - digit) / base { return .None }
+        v = v * base + digit
+        seen = true
+    }
+    if seen { .Some(v) } else { .None }
+}
+
+impl std.Json for Num {
+    fn to_json(x: Num, mut out: [u8], mut at: u64) {
+        if x.value <= MAX_PLAIN { std.Json.to_json(x.value, mut out, mut at) } else { std.Json.to_json(digits(x.value), mut out, mut at) }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Num fails { std.json.Bad } { std.Json.from_json_at<Num>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Num fails { std.json.Bad } {
+        let from = at
+        let v = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        if v.as_u64() is .Some(n) { return Num { value: n } }
+        if v.as_str_view() is .Some(s) && parse_num(s) is .Some(n) { return Num { value: n } }
+        fail std.json.Bad { at: from, field: .None, expected: "a whole number or a \"0x\" string", found: if v.is_str() { .Str } else { .Other } }
+    }
+    fn absent() -> Num fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a number", found: .Missing }
+    }
+}
+
+impl std.JsonSchema for Num {
+    fn json_schema() -> std.json.Value {
+        std.json.Value.parse(r#"{"type":["integer","string"],"minimum":0,"description":"0 to 2^64-1. Use a string such as \"0xff\" above 2^53."}"#) ?? .Null
+    }
+}

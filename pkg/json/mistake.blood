@@ -1,0 +1,92 @@
+/// Everything that can be wrong with the JSON form before the circuit itself is checked.
+namespace nomi.json
+
+/// A stable reason. Its `text()` never changes meaning.
+@derive(Copy, Eq, Show)
+pub enum MistakeCode {
+    /// The text is not valid JSON.
+    BadJson
+    /// The value has the wrong type or does not fit.
+    BadValue
+    /// The `format` number is not one this version reads.
+    BadFormat
+    /// A signal has an `op` that does not exist.
+    UnknownOp
+    /// A field that is not part of the format, or that this `op` does not use.
+    UnknownField
+    /// A field that is needed and not there.
+    MissingField
+    /// A field that is there twice.
+    RepeatedField
+    /// A width that is not 1 to 64.
+    BadWidth
+    /// A reference to a signal that does not exist.
+    UnknownSignal
+    /// A reference to a memory that does not exist.
+    UnknownMemory
+}
+
+pub fn MistakeCode.text(c: MistakeCode) -> str {
+    match c {
+        .BadJson => "bad_json"
+        .BadValue => "bad_value"
+        .BadFormat => "bad_format"
+        .UnknownOp => "unknown_op"
+        .UnknownField => "unknown_field"
+        .MissingField => "missing_field"
+        .RepeatedField => "repeated_field"
+        .BadWidth => "bad_width"
+        .UnknownSignal => "unknown_signal"
+        .UnknownMemory => "unknown_memory"
+    }
+}
+
+/// One mistake in the JSON.
+pub struct Mistake {
+    pub code: MistakeCode
+    /// Where in the text, such as `signals[3].next`.
+    pub path: str
+    /// The signal, memory, output or property it belongs to, when that is known.
+    pub at: str = ""
+    pub expected: str = ""
+    pub actual: str = ""
+    /// For an unknown name: the only existing name that is spelled almost the same.
+    pub near: Option<str> = .None
+}
+
+/// Every mistake found in one pass.
+pub struct Mistakes { pub list: Vec<Mistake> }
+
+/// The number of letters to add, drop or change to turn `x` into `y`.
+priv fn distance(x: str, y: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..=y.len() { row.push(j) }
+    for i in 0..x.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let above = row[j + 1]
+            let changed = if x.byte(i) == y.byte(j) { corner } else { corner + 1 }
+            row[j + 1] = std.num.min(changed, std.num.min(above, row[j]) + 1)
+            corner = above
+        }
+    }
+    row[y.len()]
+}
+
+/// The one name in `names` that is at most 2 letters away from `wanted`, if there is exactly one closest.
+pub fn nearest(wanted: str, names: Vec<str>) -> Option<str> {
+    let best: u64 = 3
+    let found: Option<str> = .None
+    for n in names {
+        let long = std.num.max(n.len(), wanted.len())
+        let short = std.num.min(n.len(), wanted.len())
+        if long > 64 || long - short > 2 { continue }
+        let d = distance(wanted, n)
+        // Short names are too easy to confuse: `a` is one letter away from `b`.
+        if d * 2 >= long || d > best || d == 0 { continue }
+        found = if d == best { .None } else { .Some(n.clone()) }
+        best = d
+    }
+    found
+}

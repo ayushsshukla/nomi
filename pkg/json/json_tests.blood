@@ -1,0 +1,157 @@
+namespace nomi.json
+
+priv const COUNTER: str = r#"{"format":1,"name":"counter","signals":[{"name":"en","width":1,"op":"input"},{"name":"count","width":8,"op":"reg","reset":0,"next":"bumped","en":"en"},{"name":"one","width":8,"op":"const","value":1},{"name":"bumped","width":8,"op":"add","a":"count","b":"one"}],"outputs":[{"name":"q","signal":"count"}]}"#
+
+test "the documented counter reads, runs and writes back the same text" {
+    let net = decode(COUNTER)?
+    assert encode(net) == COUNTER
+    let s = nomi.Sim.new(nomi.elaborate(move net)?)
+    s.set("en", 1)?
+    for _ in 0..3 { s.step()? }
+    assert s.get("q")? == 3
+}
+
+@overflow(wrap)
+priv fn roll(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 29) ^ (seed >> 3)
+}
+
+priv fn random_op(mut r: u64, count: u64) -> nomi.Op {
+    let a = nomi.NodeId { index: (roll(mut r) % count).to_u32() }
+    let b = nomi.NodeId { index: (roll(mut r) % count).to_u32() }
+    let c = nomi.NodeId { index: (roll(mut r) % count).to_u32() }
+    let unary: [nomi.UnaryOp; 5] = [.Not, .Neg, .AndAll, .OrAll, .XorAll]
+    let binary: [nomi.BinaryOp; 15] = [.And, .Or, .Xor, .Add, .Sub, .Mul, .Eq, .Ne, .LtU, .LtS, .GeU, .GeS, .Shl, .ShrU, .ShrS]
+    match roll(mut r) % 11 {
+        0 => .Input
+        1 => .Const(roll(mut r) << (roll(mut r) % 40))
+        2 => .Reg { reset: roll(mut r), next: .Some(a), en: .Some(b) }
+        3 => .Reg { reset: 0, next: .None, en: .None }
+        4 => .Read { mem: nomi.MemId { index: (roll(mut r) % 2).to_u32() }, addr: a }
+        5 => .Unary { op: unary[roll(mut r) % 5], a }
+        6 => .Slice { a, hi: (roll(mut r) % 64).to_u8(), lo: (roll(mut r) % 64).to_u8() }
+        7 => .Concat { hi: a, lo: b }
+        8 => .Mux { sel: a, yes: b, no: c }
+        9 => if roll(mut r) % 2 == 0 { .Zext(a) } else { .Sext(a) }
+        _ => .Binary { op: binary[roll(mut r) % 15], a, b }
+    }
+}
+
+/// Any netlist whose ids exist, whether or not its widths make sense.
+priv fn random_net(mut r: u64) -> nomi.Netlist {
+    let count = 1 + roll(mut r) % 20
+    let net = nomi.Netlist { name: "r\"\n é", nodes: [], mems: [], outputs: [], properties: [] }
+    for i in 0..count {
+        let width = nomi.Width((1 + roll(mut r) % 64).to_u8())
+        net.nodes.push(nomi.Node { name: "n$i", width, op: random_op(mut r, count) })
+    }
+    for i in 0..2u64 {
+        let w = nomi.Write {
+            en: nomi.NodeId { index: 0 }
+            addr: nomi.NodeId { index: (roll(mut r) % count).to_u32() }
+            data: nomi.NodeId { index: (roll(mut r) % count).to_u32() }
+        }
+        let write: Option<nomi.Write> = if i == 0 { .Some(w) } else { .None }
+        net.mems.push(nomi.Mem { name: "m$i", width: 64, depth: roll(mut r), init: [std.u64.MAX, roll(mut r), 0], write })
+    }
+    let last = nomi.NodeId { index: (count - 1).to_u32() }
+    net.outputs.push(nomi.Output { name: "o", node: last, valid_when: .None })
+    net.outputs.push(nomi.Output { name: "p", node: last, valid_when: .Some(nomi.NodeId { index: 0 }) })
+    for k in [nomi.PropertyKind.Check, .Assume, .Cover] { net.properties.push(nomi.Property { name: "is_$k", kind: k, cond: last }) }
+    net
+}
+
+test "any netlist survives writing and reading" (seed: u64) {
+    let r = seed + 1
+    for _ in 0..40 {
+        let net = random_net(mut r)
+        let text = encode(net)
+        let back = decode(text)?
+        assert encode(back) == text
+        assert back.name == net.name && back.nodes.len() == net.nodes.len()
+        for i in 0..net.nodes.len() {
+            assert back.nodes[i].name == net.nodes[i].name
+            assert back.nodes[i].op == net.nodes[i].op
+            assert back.nodes[i].width.to_u64() == net.nodes[i].width.to_u64()
+        }
+        for i in 0..2 {
+            assert back.mems[i].init == net.mems[i].init && back.mems[i].depth == net.mems[i].depth
+            assert back.mems[i].write == net.mems[i].write
+        }
+        assert back.outputs[1].valid_when == net.outputs[1].valid_when
+        assert back.properties[2].kind == net.properties[2].kind
+    }
+}
+
+test "large numbers are written as hex text and read in every form" {
+    assert std.json.encode(Num { value: 9007199254740991 }) == "9007199254740991"
+    assert std.json.encode(Num { value: 9007199254740992 }) == r#""0x20000000000000""#
+    assert std.json.encode(Num { value: std.u64.MAX }) == r#""0xffffffffffffffff""#
+    for text in ["18446744073709551615", r#""18446744073709551615""#, r#""0xffff_ffff_ffff_ffff""#] {
+        assert std.json.decode<Num>(text)?.value == std.u64.MAX
+    }
+    for text in ["18446744073709551616", r#""0x10000000000000000""#, "-1", "1.5", r#""""#, r#""0x""#, r#""12z""#, "null"] {
+        assert (try std.json.decode<Num>(text)).is_err()
+    }
+}
+
+/// Each mistake as `code path at near`.
+priv fn mistakes(text: str) -> Vec<str> {
+    try {
+        let _ = decode(text)?
+        []
+    } catch { Mistakes { list } => ["${m.code.text()} ${m.path} ${m.at} ${m.near ?? "-"}" for m in list] }
+}
+
+test "every mistake comes back at once, with its place and its signal" {
+    let text = r#"{"name":"x","signals":[
+        {"name":"count","width":8,"op":"reg","next":"bumpd"},
+        {"name":"bumped","width":8,"op":"add","a":"count"},
+        {"name":"big","width":65,"op":"input","a":"count"},
+        {"name":"r","width":8,"op":"read","mem":"ram","addr":"count"}],
+        "outputs":[{"name":"q","signal":"nothing"}]}"#
+    assert mistakes(text) == [
+        "unknown_signal signals[0].next count bumped",
+        "missing_field signals[1].b bumped -",
+        "bad_width signals[2].width big -",
+        "unknown_field signals[2].a big -",
+        "unknown_memory signals[3].mem r -",
+        "unknown_signal outputs[0].signal q -",
+    ]
+}
+
+test "shape mistakes name the item and the field" {
+    let text = r#"{"name":"x","extra":1,"signals":[
+        {"name":"p","width":8,"op":"adder"},
+        {"name":"q","width":"8","op":"input"},
+        {"name":"r","width":8},
+        {"name":"s","width":8,"op":"input","colour":1},
+        {"name":"t","width":8,"width":9,"op":"input"},
+        7]}"#
+    assert mistakes(text) == [
+        "unknown_field extra  -",
+        "unknown_op signals[0].op p -",
+        "bad_value signals[1].width q -",
+        "missing_field signals[2].op r -",
+        "unknown_field signals[3].colour s -",
+        "repeated_field signals[4].width t -",
+        "bad_value signals[5]  -",
+    ]
+    assert mistakes("{") == ["bad_json   -"]
+    assert mistakes("[]") == ["bad_value   -"]
+    assert mistakes("{}") == ["missing_field name  -", "missing_field signals  -"]
+    assert mistakes(r#"{"format":2,"name":"x","signals":{}}"#) == ["bad_format format  -", "bad_value signals  -"]
+}
+
+test "a near miss is offered only when it is the single closest name" {
+    assert nearest("bumpd", ["bumped", "count"]) == .Some("bumped")
+    assert nearest("date", ["data", "gate"]) == .None
+    assert nearest("a", ["b"]) == .None
+}
+
+test "the schema lists the operations and the required fields" {
+    let schema = std.json.encode(std.JsonSchema.json_schema<Doc>())
+    assert schema.contains(r#""shru""#) && schema.contains(r#""xor_all""#)
+    assert schema.contains(r#""required":["name","signals"]"#)
+}
