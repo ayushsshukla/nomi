@@ -1,0 +1,175 @@
+/// Changes to a circuit, addressed by name.
+namespace nomi.agent
+
+/// One change. Several are applied in order, and only the result has to make sense.
+@derive(Eq, std.Json, std.JsonSchema)
+@std.Json(tag: "edit", rename_all: "snake_case", deny_unknown_fields)
+pub enum Edit {
+    /// Adds a new signal.
+    AddSignal { signal: nomi.json.Signal }
+    /// Replaces the signal of the same name. Everything that reads it now reads the new one.
+    ReplaceSignal { signal: nomi.json.Signal }
+    /// Points one field at another signal. `name` is a signal, an output (`signal`, `valid_when`)
+    /// or a memory (`en`, `addr`, `data`). Leave `to` out to clear an optional field.
+    Rewire { name: str, field: nomi.json.RefField, to: Option<str> }
+    /// Removes a signal. Nothing may still read it at the end.
+    RemoveSignal { name: str }
+    /// Renames a signal everywhere it is used.
+    Rename { name: str, to: str }
+}
+
+/// A circuit's JSON form while edits are applied, with an index of its signals.
+priv struct Draft {
+    doc: nomi.json.Doc
+    // Where each signal is in `doc.signals`.
+    index: std.BTreeMap<str, u64>
+    // For each current name, the name the signal had before the first edit.
+    origin: std.BTreeMap<str, str>
+    // Whether each entry of `doc.signals` was removed. They are dropped at the end.
+    gone: Vec<bool>
+}
+
+priv fn draft_of(move doc: nomi.json.Doc) -> Draft {
+    let gone: Vec<bool> = Vec.filled(doc.signals.len(), false)
+    let d = Draft { doc: move doc, index: std.BTreeMap.new(), origin: std.BTreeMap.new(), gone: move gone }
+    for i in 0..d.doc.signals.len() {
+        let name = d.doc.signals[i].name.clone()
+        d.index.insert(name.clone(), i)
+        d.origin.insert(name.clone(), move name)
+    }
+    d
+}
+
+/// The edited circuit, without the removed signals.
+priv fn finish(d: Draft) -> nomi.json.Doc {
+    let out = d.doc.clone()
+    out.signals = []
+    for i in 0..d.doc.signals.len() {
+        if !d.gone[i] { out.signals.push(d.doc.signals[i].clone()) }
+    }
+    out
+}
+
+/// Applies one edit, or explains why it cannot be. `place` is where the edit is in the request.
+priv fn apply_edit(mut d: Draft, e: Edit, place: str) -> Option<Problem> {
+    let at = e.target()
+    let problem = d.try_edit(e, at)
+    if problem is .Some(p) { return .Some(Problem { place: place.clone(), ..p }) }
+    .None
+}
+
+/// The name an edit is about.
+priv fn Edit.target(e: Edit) -> str {
+    match e {
+        .AddSignal(signal) | .ReplaceSignal(signal) => signal.name.clone()
+        .Rewire { name, .. } | .Rename { name, .. } => name.clone()
+        .RemoveSignal(name) => name.clone()
+    }
+}
+
+priv fn Draft.try_edit(mut d: Draft, e: Edit, at: str) -> Option<Problem> {
+    match e {
+        .AddSignal(signal) => {
+            if d.is_taken(at) { return .Some(refusal(.NameTaken, at, "$at already exists. Use replace_signal to change it.")) }
+            d.index.insert(at.clone(), d.doc.signals.len())
+            d.doc.signals.push(signal.clone())
+            d.gone.push(false)
+        }
+        .ReplaceSignal(signal) => {
+            let .Some(i) = d.index.get_cloned(at) else { return .Some(no_signal(d.doc, at)) }
+            d.doc.signals[i] = signal.clone()
+        }
+        .Rewire { field, to, .. } => return d.rewire(at, field, to)
+        .RemoveSignal(_) => {
+            let .Some(i) = d.index.get_cloned(at) else { return .Some(no_signal(d.doc, at)) }
+            d.gone[i] = true
+            let _ = d.index.remove(at)
+        }
+        .Rename { to, .. } => {
+            let .Some(i) = d.index.get_cloned(at) else { return .Some(no_signal(d.doc, at)) }
+            if at == to { return .None }
+            if to.is_empty() || d.is_taken(to) { return .Some(refusal(.NameTaken, at, "The new name \"$to\" is empty or already used.")) }
+            d.doc.signals[i].name = to.clone()
+            let _ = d.index.remove(at)
+            d.index.insert(to.clone(), i)
+            // A removed signal keeps its old name in `origin`, so taking over that name forgets it.
+            let _ = d.origin.remove(to)
+            if d.origin.remove(at) is .Some(old) { d.origin.insert(to.clone(), move old) }
+            rename_refs(mut d.doc, at, to)
+        }
+    }
+    .None
+}
+
+priv fn Draft.is_taken(d: Draft, name: str) -> bool {
+    if d.index.contains(name) { return true }
+    for m in d.doc.memories {
+        if m.name == name { return true }
+    }
+    false
+}
+
+priv fn Draft.rewire(mut d: Draft, name: str, field: nomi.json.RefField, to: Option<str>) -> Option<Problem> {
+    let wrong = refusal(.NoSuchField, name, "$name has no field called ${field.text()}.")
+    let needed = Problem {
+        code: nomi.json.MistakeCode.MissingField.text(), at: name.clone(), message: "${field.text()} cannot be left out.",
+    }
+    if field is .Signal | .ValidWhen {
+        for i in 0..d.doc.outputs.len() {
+            if d.doc.outputs[i].name != name { continue }
+            if field is .ValidWhen {
+                d.doc.outputs[i].valid_when = to.clone()
+                return .None
+            }
+            let .Some(x) = to else { return .Some(needed) }
+            d.doc.outputs[i].signal = x.clone()
+            return .None
+        }
+        return .Some(wrong)
+    }
+    if d.index.get_cloned(name) is .Some(i) {
+        if !d.doc.signals[i].op.refs().contains(field) { return .Some(wrong) }
+        if to is .None && !(field is .Next | .En) { return .Some(needed) }
+        d.doc.signals[i].set_ref(field, to.clone())
+        return .None
+    }
+    for i in 0..d.doc.memories.len() {
+        if d.doc.memories[i].name != name { continue }
+        let .Some(port) = d.doc.memories[i].write.clone() else { return .Some(wrong) }
+        let .Some(x) = to else { return .Some(needed) }
+        match field {
+            .En => { port.en = x.clone() }
+            .Addr => { port.addr = x.clone() }
+            .Data => { port.data = x.clone() }
+            _ => return .Some(wrong)
+        }
+        d.doc.memories[i].write = .Some(port)
+        return .None
+    }
+    .Some(no_signal(d.doc, name))
+}
+
+/// Makes every reference to the signal `from` say `to`.
+priv fn rename_refs(mut d: nomi.json.Doc, from: str, to: str) {
+    map_refs(mut d) { name => if name == from { to.clone() } else { name.clone() } }
+}
+
+/// Rewrites every reference to a signal. References to memories are left alone.
+priv fn map_refs(mut d: nomi.json.Doc, f: str -> str) {
+    for i in 0..d.signals.len() {
+        for field in nomi.json.SIGNAL_REFS {
+            if field is .Mem { continue }
+            if d.signals[i].ref(field) is .Some(name) { d.signals[i].set_ref(field, .Some(f(name))) }
+        }
+    }
+    for i in 0..d.memories.len() {
+        if d.memories[i].write.clone() is .Some(w) {
+            d.memories[i].write = .Some(nomi.json.WritePort { en: f(w.en), addr: f(w.addr), data: f(w.data) })
+        }
+    }
+    for i in 0..d.outputs.len() {
+        d.outputs[i].signal = f(d.outputs[i].signal)
+        if d.outputs[i].valid_when.clone() is .Some(v) { d.outputs[i].valid_when = .Some(f(v)) }
+    }
+    for i in 0..d.properties.len() { d.properties[i].signal = f(d.properties[i].signal) }
+}

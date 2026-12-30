@@ -1,0 +1,8 @@
+/// `nomi.agent`: the operations on circuits, as typed requests and answers. The command line and
+/// the MCP server are thin layers over it. No access to the outside world.
+Package {
+    name: "nomi.agent"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "nomi" }, Dep { name: "nomi.json" }]
+}

@@ -1,0 +1,49 @@
+/// Signal values as a JSON object, in a fixed order.
+namespace nomi.agent
+
+/// Names with their values, written as `{"en":1,"count":7}`.
+@derive(Eq)
+pub struct Values { pub list: Vec<(str, nomi.json.Num)> }
+
+impl std.Json for Values {
+    fn to_json(x: Values, mut out: [u8], mut at: u64) {
+        put(mut out, mut at, '{')
+        for i in 0..x.list.len() {
+            if i > 0 { put(mut out, mut at, ',') }
+            std.Json.to_json(x.list[i].0, mut out, mut at)
+            put(mut out, mut at, ':')
+            std.Json.to_json(x.list[i].1, mut out, mut at)
+        }
+        put(mut out, mut at, '}')
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Values fails { std.json.Bad } { std.Json.from_json_at<Values>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Values fails { std.json.Bad } {
+        let from = at
+        let v = std.Json.from_json_at<std.json.Value>(bytes, mut at, depth)?
+        let .Object { keys, values } = v else {
+            fail std.json.Bad { at: from, field: .None, expected: "an object of names and numbers", found: .Other }
+        }
+        let out = Values { list: [] }
+        for i in 0..keys.len() {
+            let n = std.json.decode<nomi.json.Num>(values.get(i).encode()) catch {
+                e => fail std.json.Bad { at: from, field: .Some(keys.get(i).clone()), ..e },
+            }
+            out.list.push((keys.get(i).clone(), n))
+        }
+        out
+    }
+    fn absent() -> Values fails { std.json.Bad } { Values { list: [] } }
+}
+
+/// Writes one byte, or only counts it when `out` is full.
+priv fn put(mut out: [u8], mut at: u64, b: u8) {
+    if at < out.len() { out[at] = b }
+    at += 1
+}
+
+impl std.JsonSchema for Values {
+    fn json_schema() -> std.json.Value {
+        let number = std.JsonSchema.json_schema<nomi.json.Num>().encode()
+        std.json.Value.parse("{\"type\":\"object\",\"additionalProperties\":$number}") ?? .Null
+    }
+}

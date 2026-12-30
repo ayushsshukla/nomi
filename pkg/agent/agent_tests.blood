@@ -1,0 +1,194 @@
+namespace nomi.agent
+
+/// A counter that wraps from 9 to 0, with one check. `limit`, `ok` belong to the specification.
+priv const DECADE: str = r#"{"name":"decade","signals":[
+    {"name":"en","width":1,"op":"input"},
+    {"name":"count","width":4,"op":"reg","next":"next","en":"en"},
+    {"name":"one","width":4,"op":"const","value":1},
+    {"name":"zero","width":4,"op":"const","value":0},
+    {"name":"nine","width":4,"op":"const","value":9},
+    {"name":"plus","width":4,"op":"add","a":"count","b":"one"},
+    {"name":"wrap","width":1,"op":"eq","a":"count","b":"nine"},
+    {"name":"next","width":4,"op":"mux","sel":"wrap","yes":"zero","no":"plus"},
+    {"name":"limit","width":4,"op":"const","value":10},
+    {"name":"ok","width":1,"op":"ltu","a":"count","b":"limit"},
+    {"name":"full","width":1,"op":"eq","a":"count","b":"nine"}],
+    "outputs":[{"name":"q","signal":"count"}],
+    "properties":[{"name":"below_ten","kind":"check","signal":"ok"},{"name":"reaches_nine","kind":"cover","signal":"full"}]}"#
+
+priv fn session() -> Session { Session.new(std.crypto.SipKey.from_bytes([7; 16])) }
+
+priv fn body(text: str) -> Body fails { std.json.Bad } { Body { value: std.json.Value.parse(text)? } }
+
+priv fn loaded(text: str) -> (Session, Status) fails { std.json.Bad, Refused } {
+    let s = session()
+    let status = s.load(LoadRequest { id: "c", circuit: body(text)? })?
+    (s, status)
+}
+
+priv fn patch_of(rev: str, edits: str) -> PatchRequest fails { std.json.Bad } {
+    std.json.decode<PatchRequest>("{\"id\":\"c\",\"base_rev\":\"$rev\",\"edits\":$edits}")?
+}
+
+/// The codes of the problems a patch is refused with. Empty when it is accepted.
+priv fn codes(mut s: Session, rev: str, edits: str) -> Vec<str> fails { std.json.Bad } {
+    let r = patch_of(rev, edits)?
+    try {
+        let _ = s.patch(r)?
+        []
+    } catch { Refused { problems, .. } => [p.code.clone() for p in problems] }
+}
+
+test "loading gives a revision and a specification hash that ignore spacing" {
+    let (_, one) = loaded(DECADE)?
+    let (_, two) = loaded(DECADE.replace("\n", " "))?
+    assert one.ready && one.problems.is_empty()
+    assert one.rev.len() == 12 && one.rev == two.rev && one.spec == two.spec
+}
+
+test "a patch that makes a loop is refused with the loop, and the circuit stays as it was" {
+    let (s, before) = loaded(DECADE)?
+    let r = patch_of(before.rev, r#"[{"edit":"rewire","name":"plus","field":"a","to":"next"}]"#)?
+    let refused: Refused = try {
+        let _ = s.patch(r)?
+        Refused { problems: [] }
+    } catch { e => e }
+    assert refused.problems.len() == 1
+    assert refused.problems[0].code == "comb_loop"
+    assert refused.problems[0].path == ["plus", "next"]
+    assert refused.rev == .Some(before.rev.clone())
+    assert s.elaborate(ElaborateRequest { id: "c" })? == before
+}
+
+test "a patch moves the revision, and the old revision is then stale" {
+    let (s, before) = loaded(DECADE)?
+    let edits = r#"[{"edit":"add_signal","signal":{"name":"two","width":4,"op":"const","value":2}},{"edit":"rewire","name":"plus","field":"b","to":"two"}]"#
+    let after = s.patch(patch_of(before.rev, edits)?)?
+    assert after.rev != before.rev && after.spec == before.spec && after.signals == before.signals + 1
+    assert codes(mut s, before.rev, edits)? == ["stale_rev"]
+}
+
+test "edits apply together or not at all, and every bad edit is reported" {
+    let (s, before) = loaded(DECADE)?
+    let edits = r#"[{"edit":"rename","name":"plus","to":"sum"},{"edit":"rewire","name":"sum","field":"sel","to":"one"},
+        {"edit":"remove_signal","name":"nothing"},{"edit":"rename","name":"one","to":"zero"},{"edit":"rewire","name":"sum","field":"a"},
+        {"edit":"add_signal","signal":{"name":"en","width":1,"op":"input"}}]"#
+    assert codes(mut s, before.rev, edits)? == ["no_such_field", "unknown_signal", "name_taken", "missing_field", "name_taken"]
+    assert codes(mut s, before.rev, r#"[{"edit":"remove_signal","name":"one"}]"#)? == ["unknown_signal"]
+    assert codes(mut s, before.rev, "[]")? == ["nothing_to_do"]
+    assert s.elaborate(ElaborateRequest { id: "c" })? == before
+}
+
+test "the specification cannot be changed by any route" {
+    let (s, before) = loaded(DECADE)?
+    let routes: Vec<str> = [
+        // Straight at the logic of the property.
+        r#"[{"edit":"replace_signal","signal":{"name":"limit","width":4,"op":"const","value":15}}]"#,
+        r#"[{"edit":"rewire","name":"ok","field":"b","to":"one"}]"#,
+        // Removing a signal and giving its name to another one.
+        r#"[{"edit":"add_signal","signal":{"name":"x","width":4,"op":"const","value":15}},{"edit":"remove_signal","name":"limit"},{"edit":"rename","name":"x","to":"limit"}]"#,
+        r#"[{"edit":"remove_signal","name":"limit"},{"edit":"add_signal","signal":{"name":"limit","width":4,"op":"const","value":15}}]"#,
+        // Leaving the property to look at a signal that the outputs no longer use.
+        r#"[{"edit":"add_signal","signal":{"name":"c2","width":4,"op":"reg","next":"plus"}},{"edit":"rewire","name":"q","field":"signal","to":"c2"},{"edit":"replace_signal","signal":{"name":"plus","width":4,"op":"add","a":"c2","b":"one"}},{"edit":"replace_signal","signal":{"name":"count","width":4,"op":"const","value":0}}]"#,
+    ]
+    for edits in routes { assert codes(mut s, before.rev, edits)? == ["spec_locked"] }
+    // Loading a weaker version over it.
+    let weaker = LoadRequest { id: "c", circuit: body(DECADE.replace("\"value\":10", "\"value\":15"))? }
+    let refused: Vec<str> = try {
+        let _ = s.load(weaker)?
+        []
+    } catch { Refused { problems, .. } => problems[0].path.clone() }
+    assert refused == ["limit"]
+    assert s.elaborate(ElaborateRequest { id: "c" })? == before
+}
+
+test "renaming a signal that a property uses is allowed" {
+    let (s, before) = loaded(DECADE)?
+    let edits = r#"[{"edit":"rename","name":"count","to":"value"},{"edit":"rename","name":"limit","to":"top"},{"edit":"rename","name":"one","to":"limit"}]"#
+    let after = s.patch(patch_of(before.rev, edits)?)?
+    assert after.ready && after.spec != before.spec
+    assert std.json.encode(s.doc("c")?).contains(r#""op":"ltu","a":"value","b":"top""#)
+}
+
+test "a circuit with mistakes is held and can be patched with the suggested repairs" {
+    let broken = DECADE.replace(r#""name":"wrap","width":1"#, r#""name":"wrap","width":4"#).replace(r#""name":"zero","width":4"#, r#""name":"zero","width":3"#)
+    let (s, before) = loaded(broken)?
+    assert !before.ready
+    assert [p.code.clone() for p in before.problems] == ["width_mismatch", "select_not_one_bit", "width_mismatch"]
+    let .Some(fix) = before.problems[0].suggest.clone() else { fail Refused { problems: [] } }
+    let after = s.patch(PatchRequest { id: "c", base_rev: before.rev.clone(), edits: [fix] })?
+    assert !after.ready && after.problems.len() == 1 && after.problems[0].at == "next"
+    let last = s.patch(patch_of(after.rev, r#"[{"edit":"replace_signal","signal":{"name":"zero","width":4,"op":"const","value":0}}]"#)?)?
+    assert last.ready
+}
+
+test "a constant of the wrong width is repaired only when nothing else reads it" {
+    let narrow = DECADE.replace(r#""name":"limit","width":4"#, r#""name":"limit","width":5"#)
+    let (_, one) = loaded(narrow)?
+    assert one.problems[0].at == "ok"
+    assert one.problems[0].suggest is .Some(.ReplaceSignal(s)) && s.name == "limit" && s.width == 4
+    let (_, shared) = loaded(DECADE.replace(r#""name":"nine","width":4"#, r#""name":"nine","width":5"#))?
+    assert shared.problems.len() == 2 && shared.problems[0].suggest is .None
+}
+
+test "an addition declared wider than its operands gets no repair, because the carry may be wanted" {
+    let (_, st) = loaded(DECADE.replace(r#""name":"plus","width":4"#, r#""name":"plus","width":5"#))?
+    assert st.problems[0].code == "width_mismatch" && st.problems[0].suggest is .None
+}
+
+test "show gives ports and state, one signal, and its cone" {
+    let (s, _) = loaded(DECADE)?
+    let all = s.show(std.json.decode<ShowRequest>(r#"{"id":"c"}"#)?)?
+    assert all.inputs.len() == 1 && all.registers[0].name == "count" && all.outputs[0].width == 4
+    assert all.properties.len() == 2 && all.signals.is_empty()
+    let one = s.show(std.json.decode<ShowRequest>(r#"{"id":"c","signal":"count","cone":0}"#)?)?
+    assert one.cone == ["count"]
+    assert [u.name.clone() for u in one.used_by] == ["plus", "wrap", "ok", "full", "q"]
+    let deep = s.show(std.json.decode<ShowRequest>(r#"{"id":"c","signal":"count","cone":1,"limit":3}"#)?)?
+    // 8 signals reach `count` over one edge, and `count` has 5 readers.
+    assert deep.cone == ["en", "count", "one"] && deep.more == .Some(7)
+}
+
+test "a simulation lists changes only and stops at a broken check" {
+    let (s, _) = loaded(DECADE)?
+    let run = s.sim(std.json.decode<SimRequest>(r#"{"id":"c","watch":["q"],"steps":[{"cycles":2},{"set":{"en":1},"cycles":12}]}"#)?)?
+    assert run.stop is .Done && run.at_cycle == 13 && run.covered == ["reaches_nine"]
+    assert run.changes[0].cycle == 0 && run.changes[1].cycle == 3
+    assert std.json.encode(run.end) == r#"{"q":1}"#
+
+    let (t, _) = loaded(DECADE.replace(r#""name":"nine","width":4,"op":"const","value":9"#, r#""name":"nine","width":4,"op":"const","value":12"#))?
+    let bad = t.sim(std.json.decode<SimRequest>(r#"{"id":"c","steps":[{"set":{"en":1},"cycles":50}],"limit":2}"#)?)?
+    assert bad.stop is .CheckBroken && bad.property == .Some("below_ten") && bad.at_cycle == 10
+    assert bad.changes.len() == 2 && bad.more == .Some(9)
+    assert std.json.encode(bad.end) == r#"{"en":1,"count":10,"q":10}"#
+}
+
+test "a broken assumption is told apart from a broken check" {
+    let text = DECADE.replace(r#""kind":"check","signal":"ok""#, r#""kind":"check","signal":"ok"},{"name":"idle","kind":"assume","signal":"zero_en""#)
+        .replace(r#"{"name":"limit""#, r#"{"name":"zero_en","width":1,"op":"not","a":"en"},{"name":"limit""#)
+    let (s, _) = loaded(text)?
+    let run = s.sim(std.json.decode<SimRequest>(r#"{"id":"c","steps":[{"cycles":1},{"set":{"en":1}}]}"#)?)?
+    assert run.stop is .AssumeBroken && run.property == .Some("idle") && run.at_cycle == 1
+}
+
+test "simulation inputs are checked together" {
+    let (s, _) = loaded(DECADE)?
+    let r = std.json.decode<SimRequest>(r#"{"id":"c","watch":["cuont"],"steps":[{"set":{"en":2,"count":1,"enn":1}}]}"#)?
+    let got: Vec<str> = try {
+        let _ = s.sim(r)?
+        []
+    } catch { Refused { problems, .. } => ["${p.code} ${p.place}" for p in problems] }
+    assert got == ["unknown_signal ", "value_too_large steps[0].set.en", "not_an_input steps[0].set.count", "unknown_signal steps[0].set.enn"]
+}
+
+test "limits hold" {
+    let s = Session.new(std.crypto.SipKey.from_bytes([7; 16]), Limits { circuits: 1, cycles: 5 })
+    let _ = s.load(LoadRequest { id: "a", circuit: body(DECADE)? })?
+    let run = s.sim(std.json.decode<SimRequest>(r#"{"id":"a","steps":[{"cycles":18446744073709551615},{"cycles":9}]}"#)?)?
+    assert run.stop is .OverLimit && run.at_cycle == 4
+    let second = LoadRequest { id: "b", circuit: body(DECADE)? }
+    assert (try s.load(second)) is .Err(e) && e.problems[0].code == "over_limit"
+    let huge = r#"{"name":"m","signals":[],"memories":[{"name":"m","width":8,"depth":"0xffffffffffffffff"},{"name":"n","width":8,"depth":9}]}"#
+    let r = LoadRequest { id: "a", circuit: body(huge)? }
+    assert (try s.load(r)) is .Err(e) && e.problems[0].code == "over_limit"
+}

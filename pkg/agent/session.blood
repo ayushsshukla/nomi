@@ -1,0 +1,225 @@
+/// Circuits held under ids, and the operations on them.
+///
+/// Every operation takes a request and gives an answer or a `Refused`. A refused request changes nothing.
+namespace nomi.agent
+
+/// Limits that keep one request from using all time or memory.
+@derive(Copy)
+pub struct Limits {
+    pub circuits: u64 = 64
+    pub signals: u64 = 50_000
+    /// Words of all memories of one circuit together.
+    pub memory_words: u64 = 4_194_304
+    pub edits: u64 = 200
+    /// Clock cycles of one simulation.
+    pub cycles: u64 = 100_000
+    /// Clock cycles times signals of one simulation.
+    pub work: u64 = 500_000_000
+    /// Signal values listed in the changes of one simulation.
+    pub values: u64 = 20_000
+    /// Problems listed in one answer. The rest are only counted.
+    pub problems: u64 = 20
+}
+
+/// A loaded circuit.
+priv struct Held {
+    doc: nomi.json.Doc
+    /// `.None` while the circuit has mistakes.
+    circuit: Option<nomi.Circuit>
+    problems: Vec<Problem>
+    rev: str
+    spec: Spec
+    spec_hash: str
+}
+
+pub struct Session {
+    priv held: std.SecureMap<str, Held>
+    priv limits: Limits
+}
+
+/// An empty session. Ids come from outside, so the table needs a random `key`.
+pub fn Session.new(key: std.crypto.SipKey, limits: Limits = Limits {}) -> Session {
+    Session { held: std.SecureMap.with_key(key), limits }
+}
+
+/// A circuit as JSON text's value. Its schema is the one of `nomi.json.Doc`.
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct Body { pub value: std.json.Value }
+
+impl std.JsonSchema for Body {
+    fn json_schema() -> std.json.Value { std.JsonSchema.json_schema<nomi.json.Doc>() }
+}
+
+/// Loads a circuit under an id of your choice.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct LoadRequest {
+    pub id: str
+    pub circuit: Body
+}
+
+/// Changes a circuit. All the edits are applied, or none.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct PatchRequest {
+    pub id: str
+    /// The revision the edits were written for.
+    pub base_rev: str
+    pub edits: Vec<Edit>
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ElaborateRequest { pub id: str }
+
+/// Where a circuit stands.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Status {
+    pub id: str
+    pub rev: str
+    /// The hash of the properties and of the logic only they use.
+    pub spec: str
+    /// Whether the circuit is valid, so that it can be simulated and checked.
+    pub ready: bool
+    pub signals: u64
+    pub properties: u64
+    /// What keeps the circuit from being ready.
+    @std.Json(omit_empty: true)
+    pub problems: Vec<Problem> = []
+    @std.Json(omit_empty: true)
+    pub more: Option<u64> = .None
+}
+
+/// Elaborates a document. Names that resolve to nothing are a refusal; other mistakes are kept.
+priv fn hold(move doc: nomi.json.Doc, limits: Limits) -> Held fails { Refused } {
+    if doc.signals.len() > limits.signals {
+        fail refuse(.OverLimit, doc.name, "The circuit has ${doc.signals.len()} signals and the limit is ${limits.signals}.")
+    }
+    let words: u64 = 0
+    for m in doc.memories {
+        if m.depth.value > limits.memory_words - words {
+            fail refuse(.OverLimit, m.name, "All memories together may have ${limits.memory_words} words.")
+        }
+        words += m.depth.value
+    }
+    let net = nomi.json.to_netlist(doc) catch {
+        nomi.json.Mistakes { list } => fail refuse_all([from_mistake(m) for m in list], limits.problems, .None),
+    }
+    let spec = spec_of(doc, net)
+    let hash = spec_hash(spec)
+    let rev = short_hash(std.json.encode(doc))
+    let problems: Vec<Problem> = []
+    let circuit: Option<nomi.Circuit> = try { .Some(nomi.elaborate(move net)?) } catch {
+        nomi.Faults { list } => {
+            let facts = facts_of(doc)
+            for f in list {
+                let p = from_fault(f)
+                p.suggest = repair(doc, facts, f)
+                problems.push(move p)
+            }
+            .None
+        }
+    }
+    Held { doc: move doc, circuit: move circuit, problems: move problems, rev, spec: move spec, spec_hash: hash }
+}
+
+priv fn status_of(id: str, h: Held, most: u64) -> Status {
+    let problems = h.problems.clone()
+    let more = trim(mut problems, most)
+    Status {
+        id: id.clone()
+        rev: h.rev.clone()
+        spec: h.spec_hash.clone()
+        ready: h.circuit is .Some(_)
+        signals: h.doc.signals.len()
+        properties: h.doc.properties.len()
+        problems: move problems
+        more
+    }
+}
+
+priv fn find(s: Session, id: str) -> view Held from { s } fails { Refused } {
+    let .Some(h) = s.held.get_view_str(id) else { fail refuse(.UnknownCircuit, id, "No circuit is loaded as \"$id\".") }
+    h
+}
+
+/// The circuit under `id`, which must be valid.
+priv fn ready(id: str, h: Held, most: u64) -> view nomi.Circuit from { h } fails { Refused } {
+    if h.circuit is .Some(c) { return c }
+    let list: Vec<Problem> = [refusal(.NotReady, id, "$id still has mistakes. Patch them first.")]
+    for p in h.problems { list.push(p.clone()) }
+    fail refuse_all(move list, most, .Some(h.rev.clone()))
+}
+
+/// Refuses a new version whose specification differs from the old one's.
+priv fn check_lock(id: str, old: Spec, new: Spec, rev: str) fails { Refused } {
+    let names = changed(old, new)
+    if names.is_empty() { return }
+    let p = refusal(.SpecLocked, id, "This would change what is being checked. The properties and the logic only they use stay fixed.")
+    p.path = move names
+    fail Refused { problems: [p], rev: .Some(rev.clone()) }
+}
+
+/// Loads a circuit, also one with mistakes, so that it can be patched into shape.
+///
+/// Loading over a valid circuit counts as an edit: its specification has to stay the same.
+pub fn Session.load(mut s: Session, r: LoadRequest) -> Status fails { Refused } {
+    let doc = nomi.json.parse(r.circuit.value.encode()) catch {
+        nomi.json.Mistakes { list } => fail refuse_all([from_mistake(m) for m in list], s.limits.problems, .None),
+    }
+    let h = hold(move doc, s.limits)?
+    if s.held.get_view_str(r.id) is .Some(old) {
+        if old.circuit is .Some(_) { check_lock(r.id, old.spec, h.spec, old.rev)? }
+    } else if s.held.len() >= s.limits.circuits {
+        fail refuse(.OverLimit, r.id, "This session already holds ${s.limits.circuits} circuits.")
+    }
+    let out = status_of(r.id, h, s.limits.problems)
+    s.held.insert(r.id.clone(), move h)
+    out
+}
+
+/// Applies edits to the current revision.
+///
+/// A valid circuit stays valid: edits that would break it, or change its specification, are
+/// refused. A circuit that still has mistakes takes any edits whose names exist.
+pub fn Session.patch(mut s: Session, r: PatchRequest) -> Status fails { Refused } {
+    let h = find(s, r.id)?
+    if h.rev != r.base_rev {
+        let p = refusal(.StaleRev, r.id, "${r.id} has changed since that revision.")
+        p.expected = h.rev.clone()
+        p.actual = r.base_rev.clone()
+        fail Refused { problems: [p], rev: .Some(h.rev.clone()) }
+    }
+    if r.edits.is_empty() { fail refuse(.NothingToDo, r.id, "There are no edits.") }
+    if r.edits.len() > s.limits.edits {
+        fail refuse(.OverLimit, r.id, "One patch may have ${s.limits.edits} edits.")
+    }
+    let draft = draft_of(h.doc.clone())
+    let bad: Vec<Problem> = []
+    for i in 0..r.edits.len() {
+        if apply_edit(mut draft, r.edits[i], "edits[$i]") is .Some(p) { bad.push(p) }
+    }
+    if !bad.is_empty() { fail refuse_all(move bad, s.limits.problems, .Some(h.rev.clone())) }
+    let next = hold(finish(draft), s.limits) catch {
+        Refused { problems, more, .. } => fail Refused { problems: problems.clone(), more, rev: .Some(h.rev.clone()) },
+    }
+    if h.circuit is .Some(_) {
+        if !(next.circuit is .Some(_)) { fail refuse_all(next.problems.clone(), s.limits.problems, .Some(h.rev.clone())) }
+        let before = renamed(h.doc, draft.origin)
+        let old_spec = try { spec_of(before, nomi.json.to_netlist(before)?) } catch { nomi.json.Mistakes { .. } => Spec { clauses: [] } }
+        check_lock(r.id, old_spec, next.spec, h.rev)?
+    }
+    let out = status_of(r.id, next, s.limits.problems)
+    s.held.insert(r.id.clone(), move next)
+    out
+}
+
+/// Says where a circuit stands and lists its mistakes.
+pub fn Session.elaborate(s: Session, r: ElaborateRequest) -> Status fails { Refused } {
+    let h = find(s, r.id)?
+    status_of(r.id, h, s.limits.problems)
+}
+
+/// The JSON form of a loaded circuit.
+pub fn Session.doc(s: Session, id: str) -> nomi.json.Doc fails { Refused } { find(s, id)?.doc.clone() }

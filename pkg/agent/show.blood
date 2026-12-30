@@ -1,0 +1,158 @@
+/// Looks at a circuit a little at a time.
+namespace nomi.agent
+
+/// Asks for a circuit's ports, state and properties, or for one signal.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct ShowRequest {
+    pub id: str
+    /// Shows this signal and what reads it, instead of the whole circuit.
+    @std.Json(omit_empty: true)
+    pub signal: Option<str> = .None
+    /// Also lists the signals that can affect `signal`, looking back through this many clock edges.
+    @std.Json(omit_empty: true)
+    pub cone: Option<u64> = .None
+    /// Lists definitions as well as names: of the cone, or of all signals when none is chosen.
+    pub full: bool = false
+    /// The most entries in any one list.
+    pub limit: u64 = 50
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct PortInfo { pub name: str, pub width: u64 }
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct OutputInfo {
+    pub name: str
+    pub width: u64
+    pub signal: str
+    @std.Json(omit_empty: true)
+    pub valid_when: Option<str> = .None
+}
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct RegisterInfo { pub name: str, pub width: u64, pub reset: nomi.json.Num }
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct MemoryInfo { pub name: str, pub width: u64, pub depth: nomi.json.Num }
+
+/// A place that reads a signal: a signal, memory, output or property, and its field.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Use { pub name: str, pub field: str }
+
+/// What was asked for. Lists that do not apply are left out.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct ShowReply {
+    pub id: str
+    pub rev: str
+    pub spec: str
+    pub ready: bool
+    @std.Json(omit_empty: true)
+    pub inputs: Vec<PortInfo> = []
+    @std.Json(omit_empty: true)
+    pub outputs: Vec<OutputInfo> = []
+    @std.Json(omit_empty: true)
+    pub registers: Vec<RegisterInfo> = []
+    @std.Json(omit_empty: true)
+    pub memories: Vec<MemoryInfo> = []
+    @std.Json(omit_empty: true)
+    pub properties: Vec<nomi.json.PropertyDef> = []
+    /// The chosen signal.
+    @std.Json(omit_empty: true)
+    pub signal: Option<nomi.json.Signal> = .None
+    /// What reads the chosen signal.
+    @std.Json(omit_empty: true)
+    pub used_by: Vec<Use> = []
+    /// The names of the signals in the cone.
+    @std.Json(omit_empty: true)
+    pub cone: Vec<str> = []
+    /// Definitions, when `full` was set.
+    @std.Json(omit_empty: true)
+    pub signals: Vec<nomi.json.Signal> = []
+    /// How many entries `limit` cut off, over all lists.
+    @std.Json(omit_empty: true)
+    pub more: Option<u64> = .None
+}
+
+/// Answers from the current revision. Only a cone needs a valid circuit.
+pub fn Session.show(s: Session, r: ShowRequest) -> ShowReply fails { Refused } {
+    let h = find(s, r.id)?
+    let out = ShowReply { id: r.id.clone(), rev: h.rev.clone(), spec: h.spec_hash.clone(), ready: h.circuit is .Some(_) }
+    let dropped: u64 = 0
+    if r.signal is .Some(name) {
+        let at: Option<u64> = .None
+        for i in 0..h.doc.signals.len() {
+            if h.doc.signals[i].name == name {
+                at = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = at else { fail Refused { problems: [no_signal(h.doc, name)], rev: .Some(h.rev.clone()) } }
+        out.signal = .Some(h.doc.signals[i].clone())
+        out.used_by = uses_of(h.doc, name)
+        if r.cone is .Some(edges) {
+            let c = ready(r.id, h, s.limits.problems)?
+            let ids = nomi.cone(c, nomi.NodeId { index: i.to_u32() }, edges)
+            dropped += trim(mut ids, r.limit) ?? 0
+            for id in ids {
+                if r.full { out.signals.push(h.doc.signals[id.index.to_u64()].clone()) } else { out.cone.push(h.doc.signals[id.index.to_u64()].name.clone()) }
+            }
+        }
+    } else {
+        overview(h.doc, mut out)
+        if r.full {
+            for i in 0..std.num.min(h.doc.signals.len(), r.limit) { out.signals.push(h.doc.signals[i].clone()) }
+            dropped += h.doc.signals.len() - out.signals.len()
+        }
+    }
+    dropped += trim(mut out.inputs, r.limit) ?? 0
+    dropped += trim(mut out.outputs, r.limit) ?? 0
+    dropped += trim(mut out.registers, r.limit) ?? 0
+    dropped += trim(mut out.memories, r.limit) ?? 0
+    dropped += trim(mut out.properties, r.limit) ?? 0
+    dropped += trim(mut out.used_by, r.limit) ?? 0
+    if dropped > 0 { out.more = .Some(dropped) }
+    out
+}
+
+/// Ports, state and properties.
+priv fn overview(d: nomi.json.Doc, mut out: ShowReply) {
+    let widths: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for s in d.signals {
+        widths.insert(s.name.clone(), s.width)
+        if s.op is .Input { out.inputs.push(PortInfo { name: s.name.clone(), width: s.width }) }
+        if s.op is .Reg {
+            out.registers.push(RegisterInfo { name: s.name.clone(), width: s.width, reset: s.reset ?? nomi.json.Num { value: 0 } })
+        }
+    }
+    for o in d.outputs {
+        let width: u64 = widths.get_cloned(o.signal) ?? 0
+        out.outputs.push(OutputInfo { name: o.name.clone(), width, signal: o.signal.clone(), valid_when: o.valid_when.clone() })
+    }
+    for m in d.memories { out.memories.push(MemoryInfo { name: m.name.clone(), width: m.width, depth: m.depth }) }
+    out.properties = d.properties.clone()
+}
+
+/// Every place that reads the signal `name`.
+priv fn uses_of(d: nomi.json.Doc, name: str) -> Vec<Use> {
+    let found: Vec<Use> = []
+    for s in d.signals {
+        for f in s.op.refs() {
+            if !(f is .Mem) && s.ref(f) is .Some(x) && x == name { found.push(Use { name: s.name.clone(), field: f.text() }) }
+        }
+    }
+    for m in d.memories {
+        let .Some(w) = m.write else { continue }
+        for (x, field) in [(w.en.clone(), "en"), (w.addr.clone(), "addr"), (w.data.clone(), "data")] {
+            if x == name { found.push(Use { name: m.name.clone(), field: field.clone() }) }
+        }
+    }
+    for o in d.outputs {
+        if o.signal == name { found.push(Use { name: o.name.clone(), field: "signal" }) }
+        if o.valid_when is .Some(v) && v == name { found.push(Use { name: o.name.clone(), field: "valid_when" }) }
+    }
+    for p in d.properties {
+        if p.signal == name { found.push(Use { name: p.name.clone(), field: "signal" }) }
+    }
+    found
+}

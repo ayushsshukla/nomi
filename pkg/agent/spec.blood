@@ -1,0 +1,124 @@
+/// The part of a circuit that says what is correct, kept apart from the design itself.
+namespace nomi.agent
+
+/// One line of the specification: a property, a signal or memory only properties use, or the
+/// width of a design signal they look at.
+@derive(Eq, Ord)
+priv struct Clause { name: str, text: str }
+
+/// The properties and the logic only they use, in an order that does not depend on the netlist's.
+///
+/// A signal is part of the design when an output can depend on it, now or in a later cycle.
+/// Anything else that a property depends on is part of the specification. Design signals that a
+/// property looks at are listed by name and width, not by what they compute.
+priv struct Spec { clauses: Vec<Clause> }
+
+/// The signals and memories that something depends on.
+priv struct Reach { nodes: Vec<bool>, mems: Vec<bool> }
+
+priv fn nothing(net: nomi.Netlist) -> Reach {
+    Reach { nodes: Vec.filled(net.nodes.len(), false), mems: Vec.filled(net.mems.len(), false) }
+}
+
+/// Follows what `from` depends on. Signals and memories in `edge` are included but not looked behind.
+priv fn reach(net: nomi.Netlist, move from: Vec<nomi.NodeId>, edge: Reach) -> Reach {
+    let r = nothing(net)
+    let todo = move from
+    while (try todo.pop()).ok() is .Some(id) {
+        let i = id.index.to_u64()
+        if r.nodes[i] { continue }
+        r.nodes[i] = true
+        if edge.nodes[i] { continue }
+        let op = net.nodes[i].op
+        op.each_input { x => todo.push(x) }
+        if op is .Reg { next, en, .. } {
+            if next is .Some(x) { todo.push(x) }
+            if en is .Some(x) { todo.push(x) }
+        }
+        if op is .Read { mem, .. } {
+            let m = mem.index.to_u64()
+            if r.mems[m] { continue }
+            r.mems[m] = true
+            if edge.mems[m] { continue }
+            if net.mems[m].write is .Some(w) {
+                todo.push(w.en)
+                todo.push(w.addr)
+                todo.push(w.data)
+            }
+        }
+    }
+    r
+}
+
+/// Needs a netlist whose ids all exist.
+priv fn spec_of(d: nomi.json.Doc, net: nomi.Netlist) -> Spec {
+    let ends: Vec<nomi.NodeId> = []
+    for o in net.outputs {
+        ends.push(o.node)
+        if o.valid_when is .Some(v) { ends.push(v) }
+    }
+    let design = reach(net, move ends, nothing(net))
+    let seen = reach(net, [p.cond for p in net.properties], design)
+    let s = Spec { clauses: [] }
+    for p in d.properties { s.clauses.push(Clause { name: p.name.clone(), text: std.json.encode(p) }) }
+    for i in 0..net.nodes.len() {
+        if !seen.nodes[i] { continue }
+        let name = d.signals[i].name.clone()
+        let text = if design.nodes[i] { "${d.signals[i].width}" } else { std.json.encode(d.signals[i]) }
+        s.clauses.push(Clause { name, text })
+    }
+    for i in 0..net.mems.len() {
+        if !seen.mems[i] { continue }
+        let text = if design.mems[i] { "${d.memories[i].width}" } else { std.json.encode(d.memories[i]) }
+        s.clauses.push(Clause { name: d.memories[i].name.clone(), text })
+    }
+    s.clauses.sort()
+    s
+}
+
+/// The start of the BLAKE3 hash of some text, as hex.
+priv fn short_hash(text: str) -> str {
+    let full = std.enc.hex_32(std.hash.blake3(text))
+    full[0..12].clone()
+}
+
+priv fn spec_hash(s: Spec) -> str {
+    let text = std.bytes.Bytes.new()
+    for c in s.clauses {
+        // Names and JSON contain no raw line breaks once written as JSON.
+        std.json.push_str(mut text, c.name)
+        text.push_byte(' ')
+        text.push_str(c.text)
+        text.push_byte('\n')
+    }
+    short_hash(text.to_str() ?? "")
+}
+
+/// The names of the clauses that are in only one of two specifications, or differ.
+priv fn changed(old: Spec, new: Spec) -> Vec<str> {
+    let names: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.clauses.len() || j < new.clauses.len() {
+        let order: Ordering = if i == old.clauses.len() { .Greater } else if j == new.clauses.len() { .Less } else { old.clauses[i].cmp(new.clauses[j]) }
+        let name = if order is .Greater { new.clauses[j].name.clone() } else { old.clauses[i].name.clone() }
+        if !(order is .Greater) { i += 1 }
+        if !(order is .Less) { j += 1 }
+        if !(order is .Equal) && !names.contains(name) { names.push(move name) }
+    }
+    names
+}
+
+/// `d` with every signal called what the edits renamed it to. A signal whose name was taken over
+/// by another gets a name that matches nothing.
+priv fn renamed(d: nomi.json.Doc, origin: std.BTreeMap<str, str>) -> nomi.json.Doc {
+    let now: std.BTreeMap<str, str> = std.BTreeMap.new()
+    origin.for_each { name, old => now.insert(old.clone(), name.clone()) }
+    let out = d.clone()
+    for i in 0..out.signals.len() {
+        let name = out.signals[i].name.clone()
+        out.signals[i].name = now.get_cloned(name) ?? "?$name"
+    }
+    map_refs(mut out) { name => now.get_cloned(name) ?? "?$name" }
+    out
+}

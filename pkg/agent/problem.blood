@@ -1,0 +1,158 @@
+/// Mistakes and refusals, as data an agent can act on.
+namespace nomi.agent
+
+/// Why a request was refused, apart from mistakes in the circuit. Those keep the code from
+/// `nomi.FaultCode` or `nomi.json.MistakeCode`.
+@derive(Copy, Eq, Show)
+pub enum RefusalCode {
+    /// No circuit is loaded under this id.
+    UnknownCircuit
+    /// The circuit has changed since `base_rev`. Look at it again, then patch the current revision.
+    StaleRev
+    /// The change would alter a property, or logic that only properties use.
+    SpecLocked
+    /// The circuit still has mistakes, and this operation needs a valid one.
+    NotReady
+    /// A signal to add already exists, or a new name is taken.
+    NameTaken
+    /// The signal does not have this field.
+    NoSuchField
+    /// An input value is too large for its port.
+    ValueTooLarge
+    /// The signal exists but is not an input.
+    NotAnInput
+    /// The request goes over one of the session's limits.
+    OverLimit
+    /// The request has nothing to do.
+    NothingToDo
+}
+
+pub fn RefusalCode.text(c: RefusalCode) -> str {
+    match c {
+        .UnknownCircuit => "unknown_circuit"
+        .StaleRev => "stale_rev"
+        .SpecLocked => "spec_locked"
+        .NotReady => "not_ready"
+        .NameTaken => "name_taken"
+        .NoSuchField => "no_such_field"
+        .ValueTooLarge => "value_too_large"
+        .NotAnInput => "not_an_input"
+        .OverLimit => "over_limit"
+        .NothingToDo => "nothing_to_do"
+    }
+}
+
+/// One mistake. Empty fields are left out of the JSON.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Problem {
+    /// A stable code, such as `comb_loop` or `stale_rev`.
+    pub code: str
+    /// The signal, memory, output, property or circuit to look at.
+    @std.Json(omit_empty: true)
+    pub at: str = ""
+    /// Where in the request or the circuit's JSON, such as `signals[3].next`.
+    @std.Json(omit_empty: true)
+    pub place: str = ""
+    @std.Json(omit_empty: true)
+    pub expected: str = ""
+    @std.Json(omit_empty: true)
+    pub actual: str = ""
+    /// The names around a combinational loop, each one read by the next. For `spec_locked`, what would change.
+    @std.Json(omit_empty: true)
+    pub path: Vec<str> = []
+    /// One sentence for people.
+    pub message: str
+    /// The repair, when there is only one sensible one.
+    @std.Json(omit_empty: true)
+    pub suggest: Option<Edit> = .None
+}
+
+/// The request was refused and nothing changed.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Refused {
+    pub problems: Vec<Problem>
+    /// How many more problems there are than listed.
+    @std.Json(omit_empty: true)
+    pub more: Option<u64> = .None
+    /// The circuit's current revision, when it has one.
+    @std.Json(omit_empty: true)
+    pub rev: Option<str> = .None
+}
+
+priv fn refusal(code: RefusalCode, at: str, message: str) -> Problem {
+    Problem { code: code.text(), at: at.clone(), message: message.clone() }
+}
+
+/// An unknown signal name, with the closest known one.
+priv fn no_signal(d: nomi.json.Doc, name: str) -> Problem {
+    let names: Vec<str> = [s.name.clone() for s in d.signals]
+    let message = "There is no signal called $name."
+    if nomi.json.nearest(name, names) is .Some(n) { message.push(" Did you mean $n?") }
+    Problem { code: nomi.json.MistakeCode.UnknownSignal.text(), at: name.clone(), message }
+}
+
+/// A refusal with a single problem.
+priv fn refuse(code: RefusalCode, at: str, message: str) -> Refused {
+    Refused { problems: [refusal(code, at, message)] }
+}
+
+/// Keeps the first `most` problems and counts the rest.
+priv fn refuse_all(move problems: Vec<Problem>, most: u64, rev: Option<str>) -> Refused {
+    let more = trim(mut problems, most)
+    Refused { problems: move problems, more, rev: rev.clone() }
+}
+
+/// Cuts a list to `most` items and says how many were dropped.
+priv fn trim<T>(mut list: Vec<T>, most: u64) -> Option<u64> {
+    if list.len() <= most { return .None }
+    let extra = list.len() - most
+    list.truncate(most)
+    .Some(extra)
+}
+
+/// A mistake in the JSON as a problem.
+priv fn from_mistake(m: nomi.json.Mistake) -> Problem {
+    let what = match m.code {
+        .BadJson => "This is not valid JSON at ${m.actual}: expected ${m.expected}."
+        .BadValue => "This value does not fit. Expected ${m.expected}."
+        .BadFormat => "This format version is not known."
+        .UnknownOp => "There is no such operation."
+        .UnknownField => "This field does not belong here."
+        .MissingField => "This field is needed."
+        .RepeatedField => "This field is there twice."
+        .BadWidth => "A width is 1 to 64 bits."
+        .UnknownSignal => "There is no signal called ${m.actual}."
+        .UnknownMemory => "There is no memory called ${m.actual}."
+    }
+    if m.near is .Some(n) { what.push(" Did you mean $n?") }
+    Problem {
+        code: m.code.text(), at: m.at.clone(), place: m.path.clone(), expected: m.expected.clone(), actual: m.actual.clone(), message: what,
+    }
+}
+
+/// A fault in the netlist as a problem, without a repair.
+priv fn from_fault(f: nomi.Fault) -> Problem {
+    let want = nomi.json.digits(f.expected)
+    let got = nomi.json.digits(f.actual)
+    let at = f.at
+    let message = match f.code {
+        .WidthMismatch => "$at mixes widths: $want bits expected, $got bits found."
+        .SelectNotOneBit => "The select of $at must be 1 bit, not $got."
+        .SliceOutOfRange => "The bit range of $at does not fit: the limit is $want and it asks for $got."
+        .TooWide => "$at would have $got bits, and the most is 64."
+        .NotWider => "$at has $got bits, which is less than the $want bits it widens."
+        .BadConstant => "A value of $at is $got, and the largest that fits is $want."
+        .BadDepth => "The depth of $at does not fit: expected $want, found $got."
+        .BadAddressWidth => "The address of $at must be $want bits, not $got."
+        .UnknownNode => "$at refers to a signal that does not exist."
+        .UnknownMemory => "$at refers to a memory that does not exist."
+        .DuplicateName => "The name $at is used $got times."
+        .CombLoop => "${std.text.join(f.path, " -> ")} -> $at is a loop with no register in it."
+    }
+    let p = Problem { code: f.code.text(), at: at.clone(), path: f.path.clone(), message }
+    if !(f.code is .CombLoop) {
+        p.expected = want
+        p.actual = got
+    }
+    p
+}

@@ -1,0 +1,98 @@
+/// Finds the repair for a fault, when there is only one sensible one.
+namespace nomi.agent
+
+/// What the repairs need to know about a circuit.
+priv struct Facts {
+    signals: std.BTreeMap<str, u64>
+    // How many places read each signal.
+    uses: std.BTreeMap<str, u64>
+}
+
+priv fn facts_of(d: nomi.json.Doc) -> Facts {
+    let f = Facts { signals: std.BTreeMap.new(), uses: std.BTreeMap.new() }
+    for i in 0..d.signals.len() { f.signals.insert(d.signals[i].name.clone(), i) }
+    let seen: Vec<str> = []
+    for s in d.signals {
+        for field in s.op.refs() {
+            if !(field is .Mem) && s.ref(field) is .Some(name) { seen.push(name) }
+        }
+    }
+    for m in d.memories {
+        if m.write is .Some(w) {
+            seen.push(w.en.clone())
+            seen.push(w.addr.clone())
+            seen.push(w.data.clone())
+        }
+    }
+    for o in d.outputs {
+        seen.push(o.signal.clone())
+        if o.valid_when is .Some(v) { seen.push(v.clone()) }
+    }
+    for p in d.properties { seen.push(p.signal.clone()) }
+    for name in seen {
+        let n: u64 = f.uses.get_cloned(name) ?? 0
+        f.uses.insert(name.clone(), n + 1)
+    }
+    f
+}
+
+/// The repair for `fault`. `.None` means that there are several, or none that is safe to guess.
+priv fn repair(d: nomi.json.Doc, facts: Facts, fault: nomi.Fault) -> Option<Edit> {
+    if !(fault.code is .WidthMismatch) { return .None }
+    let .Some(i) = facts.signals.get_cloned(fault.at) else { return .None }
+    let s = d.signals[i].clone()
+    let fixed: u64 = fixed_width(d, facts, s) ?? s.width
+    if s.width != fixed {
+        s.width = fixed
+        return .Some(.ReplaceSignal(move s))
+    }
+    constant_repair(d, facts, s)
+}
+
+/// The width of a signal whose operation leaves no choice. An `add` declared one bit wider than
+/// its operands is not such a case, because the carry may be wanted.
+priv fn fixed_width(d: nomi.json.Doc, facts: Facts, s: nomi.json.Signal) -> Option<u64> {
+    match s.op {
+        .AndAll | .OrAll | .XorAll | .Eq | .Ne | .Ltu | .Lts | .Geu | .Ges => .Some(1)
+        .Slice => {
+            let hi = s.hi ?? 0
+            let lo = s.lo ?? 0
+            if hi >= lo { .Some(hi - lo + 1) } else { .None }
+        }
+        .Concat => {
+            let total = width_of(d, facts, s.a) + width_of(d, facts, s.b)
+            if total <= 64 { .Some(total) } else { .None }
+        }
+        .Read => {
+            for m in d.memories {
+                if s.mem is .Some(name) && m.name == name { return .Some(m.width) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn width_of(d: nomi.json.Doc, facts: Facts, name: Option<str>) -> u64 {
+    let .Some(n) = name else { return 0 }
+    let .Some(i) = facts.signals.get_cloned(n) else { return 0 }
+    d.signals[i].width
+}
+
+/// Two operands of different widths, one of them a constant that nothing else reads and that
+/// also fits the other width: the constant takes that width.
+priv fn constant_repair(d: nomi.json.Doc, facts: Facts, s: nomi.json.Signal) -> Option<Edit> {
+    if s.op is .Shl | .Shru | .Shrs | .Concat { return .None }
+    let .Some(a) = s.a else { return .None }
+    let .Some(b) = s.b else { return .None }
+    let .Some(i) = facts.signals.get_cloned(a) else { return .None }
+    let .Some(j) = facts.signals.get_cloned(b) else { return .None }
+    let first = d.signals[i].op is .Const
+    if first == (d.signals[j].op is .Const) || d.signals[i].width == d.signals[j].width { return .None }
+    let k = d.signals[if first { i } else { j }].clone()
+    let .Some(w) = nomi.Width.check(d.signals[if first { j } else { i }].width.to_u8()) else { return .None }
+    let value: u64 = (k.value ?? nomi.json.Num { value: 0 }).value
+    if (facts.uses.get_cloned(k.name) ?? 0) != 1 || value > nomi.mask(w) { return .None }
+    k.width = w.to_u64()
+    .Some(.ReplaceSignal(move k))
+}

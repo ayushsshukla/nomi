@@ -1,0 +1,211 @@
+/// Runs a circuit from reset and reports only what changes.
+namespace nomi.agent
+
+/// Sets some inputs, then runs some clock cycles. Inputs keep their values until set again.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Step {
+    pub set: Values = Values { list: [] }
+    pub cycles: u64 = 1
+}
+
+/// Runs a circuit from reset, with every input at 0 until it is set.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SimRequest {
+    pub id: str
+    pub steps: Vec<Step>
+    /// The signals to report. Inputs, registers and outputs when left out.
+    @std.Json(omit_empty: true)
+    pub watch: Vec<str> = []
+    /// Reports every signal.
+    pub full: bool = false
+    /// The most cycles listed in `changes`.
+    pub limit: u64 = 50
+}
+
+/// Why the run ended.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum StopReason {
+    /// All steps ran and no check broke. This says nothing about other inputs.
+    Done
+    /// `property` is a check that is 0 in cycle `at_cycle`.
+    CheckBroken
+    /// `property` is an assumption that these inputs break in cycle `at_cycle`.
+    AssumeBroken
+    /// A limit of the session ended the run early.
+    OverLimit
+}
+
+/// The watched signals that have a new value in this cycle.
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct Change { pub cycle: u64, pub set: Values }
+
+@derive(Eq, std.Json, std.JsonSchema)
+pub struct SimReply {
+    pub id: str
+    pub rev: str
+    pub stop: StopReason
+    @std.Json(omit_empty: true)
+    pub property: Option<str> = .None
+    /// The last cycle that was run. The first one is 0.
+    pub at_cycle: u64
+    /// Cycle 0 lists every watched signal, later cycles only those that changed.
+    pub changes: Vec<Change>
+    /// Cycles with changes that `limit` cut off.
+    @std.Json(omit_empty: true)
+    pub more: Option<u64> = .None
+    /// The watched signals in the last cycle.
+    pub end: Values
+    /// The covers that were 1 in some cycle.
+    @std.Json(omit_empty: true)
+    pub covered: Vec<str> = []
+}
+
+/// A watched name and the node behind it.
+priv struct Probe { name: str, node: u64 }
+
+/// Runs the steps and stops at the first broken check or assumption.
+pub fn Session.sim(s: Session, r: SimRequest) -> SimReply fails { Refused } {
+    let h = find(s, r.id)?
+    let c = ready(r.id, h, s.limits.problems)?
+    let net = c.netlist()
+    let bad: Vec<Problem> = []
+    let probes = probes_of(h.doc, net, r, mut bad)
+    let drives = drives_of(h.doc, c, r, mut bad)
+    if !bad.is_empty() { fail refuse_all(move bad, s.limits.problems, .Some(h.rev.clone())) }
+    let total: u64 = 0
+    for step in r.steps { total = total.saturating_add(step.cycles) }
+    if total == 0 { fail refuse(.NothingToDo, r.id, "The steps add up to 0 cycles.") }
+    let most = std.num.min(s.limits.cycles, std.num.max(s.limits.work / std.num.max(net.nodes.len(), 1), 1))
+
+    let out = SimReply { id: r.id.clone(), rev: h.rev.clone(), stop: .Done, at_cycle: 0, changes: [], end: Values { list: [] } }
+    let state = nomi.State.reset(c)
+    let frame = nomi.Frame.new(c)
+    let inputs: Vec<u64> = Vec.filled(c.inputs().len(), 0)
+    let last: Vec<u64> = Vec.filled(probes.len(), 0)
+    let covered: Vec<bool> = Vec.filled(net.properties.len(), false)
+    let cut: u64 = 0
+    let listed: u64 = 0
+    let cycle: u64 = 0
+    let running = true
+    for k in 0..r.steps.len() {
+        for (port, value) in drives[k] { inputs[port] = value }
+        for _ in 0..r.steps[k].cycles {
+            if cycle == most {
+                out.stop = .OverLimit
+                running = false
+                break
+            }
+            nomi.evaluate(c, state, inputs, mut frame)
+            out.at_cycle = cycle
+            let changed: Vec<(str, nomi.json.Num)> = []
+            for i in 0..probes.len() {
+                let v = frame.values[probes[i].node]
+                if cycle == 0 || v != last[i] { changed.push((probes[i].name.clone(), nomi.json.Num { value: v })) }
+                last[i] = v
+            }
+            if !changed.is_empty() {
+                if out.changes.len() < r.limit && listed + changed.len() <= s.limits.values {
+                    listed += changed.len()
+                    out.changes.push(Change { cycle, set: Values { list: move changed } })
+                } else {
+                    cut += 1
+                }
+            }
+            let stop = broken(net, frame)
+            // A cycle that the assumptions rule out covers nothing.
+            if !(stop is .Some(p) && net.properties[p].kind is .Assume) { note_covers(net, frame, mut covered) }
+            if stop is .Some(p) {
+                out.stop = if net.properties[p].kind is .Assume { .AssumeBroken } else { .CheckBroken }
+                out.property = .Some(net.properties[p].name.clone())
+                running = false
+                break
+            }
+            state.advance(c, frame)
+            cycle += 1
+        }
+        if !running { break }
+    }
+    for i in 0..probes.len() { out.end.list.push((probes[i].name.clone(), nomi.json.Num { value: last[i] })) }
+    for i in 0..covered.len() {
+        if covered[i] { out.covered.push(net.properties[i].name.clone()) }
+    }
+    if cut > 0 { out.more = .Some(cut) }
+    out
+}
+
+priv fn note_covers(net: nomi.Netlist, frame: nomi.Frame, mut covered: Vec<bool>) {
+    for i in 0..net.properties.len() {
+        if net.properties[i].kind is .Cover && frame.get(net.properties[i].cond) == 1 { covered[i] = true }
+    }
+}
+
+/// The first broken assumption, or else the first broken check. A check means nothing in a
+/// cycle that the assumptions rule out.
+priv fn broken(net: nomi.Netlist, frame: nomi.Frame) -> Option<u64> {
+    let check: Option<u64> = .None
+    for i in 0..net.properties.len() {
+        let p = net.properties[i].kind
+        if p is .Cover || frame.get(net.properties[i].cond) == 1 { continue }
+        if p is .Assume { return .Some(i) }
+        if check is .None { check = .Some(i) }
+    }
+    check
+}
+
+/// The signals to report, in the order asked for or the circuit's own.
+priv fn probes_of(d: nomi.json.Doc, net: nomi.Netlist, r: SimRequest, mut bad: Vec<Problem>) -> Vec<Probe> {
+    let probes: Vec<Probe> = []
+    if !r.watch.is_empty() && !r.full {
+        for name in r.watch {
+            let at: Option<nomi.NodeId> = net.find(name)
+            for o in net.outputs {
+                if at is .None && o.name == name { at = .Some(o.node) }
+            }
+            if at is .Some(id) { probes.push(Probe { name: name.clone(), node: id.index.to_u64() }) } else { bad.push(no_signal(d, name)) }
+        }
+        return probes
+    }
+    for i in 0..net.nodes.len() {
+        if r.full || net.nodes[i].op is .Input | .Reg { .. } { probes.push(Probe { name: net.nodes[i].name.clone(), node: i }) }
+    }
+    for o in net.outputs {
+        if net.nodes[o.node.index.to_u64()].name != o.name { probes.push(Probe { name: o.name.clone(), node: o.node.index.to_u64() }) }
+    }
+    probes
+}
+
+/// Resolves the input names of every step to positions in `Circuit.inputs`.
+priv fn drives_of(d: nomi.json.Doc, c: nomi.Circuit, r: SimRequest, mut bad: Vec<Problem>) -> Vec<Vec<(u64, u64)>> {
+    let net = c.netlist()
+    let ports: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..c.inputs().len() { ports.insert(net.node(c.inputs()[i]).name.clone(), i) }
+    let out: Vec<Vec<(u64, u64)>> = []
+    for k in 0..r.steps.len() {
+        let row: Vec<(u64, u64)> = []
+        for (name, n) in r.steps[k].set.list {
+            let place = "steps[$k].set.$name"
+            let .Some(port) = ports.get_cloned(name) else {
+                let known = net.find(name) is .Some(_)
+                let p = if known { refusal(.NotAnInput, name, "$name is not an input, so it cannot be set.") } else { no_signal(d, name) }
+                p.place = place
+                bad.push(move p)
+                continue
+            }
+            let most = nomi.mask(net.node(c.inputs()[port]).width)
+            if n.value > most {
+                let p = refusal(.ValueTooLarge, name, "$name takes at most ${nomi.json.digits(most)}.")
+                p.place = place
+                p.expected = nomi.json.digits(most)
+                p.actual = nomi.json.digits(n.value)
+                bad.push(move p)
+                continue
+            }
+            row.push((port, n.value))
+        }
+        out.push(move row)
+    }
+    out
+}
