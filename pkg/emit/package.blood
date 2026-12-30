@@ -1,0 +1,7 @@
+/// `nomi.emit`: writes circuits as Verilog, and traces as VCD files and terminal waveforms.
+Package {
+    name: "nomi.emit"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "nomi", source: .Path { path: "../nomi" } }]
+}
