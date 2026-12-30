@@ -1,0 +1,11 @@
+/// Writes the RV32I core as JSON, for the Python translations in `bench`.
+Package {
+    name: "nomi.bench_netlist"
+    entry: "nomi.bench_netlist.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "nomi", source: .Path { path: "../../pkg/nomi" } }
+        Dep { name: "nomi.json", source: .Path { path: "../../pkg/json" } }
+        Dep { name: "nomi.riscv", source: .Path { path: "../../examples/riscv" } }
+    ]
+}

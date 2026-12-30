@@ -1,0 +1,11 @@
+/// Runs recorded programs on the RV32I core in nomi's simulator, for `bench/run.py`.
+Package {
+    name: "nomi.bench_sim"
+    entry: "nomi.bench_sim.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "nomi", source: .Path { path: "../../pkg/nomi" } }
+        Dep { name: "nomi.json", source: .Path { path: "../../pkg/json" } }
+        Dep { name: "nomi.riscv", source: .Path { path: "../../examples/riscv" } }
+    ]
+}

@@ -1,0 +1,16 @@
+/// Writes the RV32I core in nomi's JSON format, one signal per line.
+///
+/// `nomi.bench_netlist FILE.json`. `bench/pyhdl.py` turns that file into PyRTL and Amaranth.
+namespace nomi.bench_netlist
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: nomi.bench_netlist FILE.json")
+            return 2
+        }
+        std.sys.write_text(args[0], nomi.json.encode_lines(nomi.riscv.build()))?
+        0
+    }
+}

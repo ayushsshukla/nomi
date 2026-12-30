@@ -1,0 +1,146 @@
+/// Runs recorded programs on nomi's simulator and compares every bus write with the recording.
+///
+/// `nomi.bench_sim FOLDER REPEATS [CORE.json]`. The core is the one built in, or a circuit file.
+/// The folder is made by `bench/run.py`, and the Verilator and
+/// Icarus testbenches read the same one. Prints `ok CYCLES WRITES`, or the first difference.
+namespace nomi.bench_sim
+
+/// 128 KiB, like the memory the writes were recorded with.
+const RAM_WORDS: u64 = 32768
+const CYCLE_LIMIT: u64 = 1_000_000
+
+priv struct Program {
+    name: str
+    image: Vec<u64>
+    /// Address, byte strobes and data of each expected write, one after the other.
+    writes: Vec<u64>
+}
+
+/// The nodes the memory looks at.
+@derive(Copy)
+priv struct Pins {
+    valid: nomi.NodeId
+    addr: nomi.NodeId
+    wdata: nomi.NodeId
+    wstrb: nomi.NodeId
+    trap: nomi.NodeId
+}
+
+/// A program did something else than the recording.
+priv struct Wrong { program: str, cycle: u64 }
+
+priv fn words(path: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for line in std.sys.Fs.read_text(path)?.trim().lines() {
+        for word in line.split(" ") { out.push(std.num.parse_u64_radix(word, 16)?) }
+    }
+    out
+}
+
+priv fn read_programs(folder: str) -> Vec<Program> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<Program> = []
+    for line in std.sys.Fs.read_text("$folder/list.txt")?.trim().lines() {
+        let name = line.split(" ")[0].clone()
+        out.push(Program { name: name.clone(), image: words("$folder/$name.hex")?, writes: words("$folder/$name.want")? })
+    }
+    out
+}
+
+priv fn output(n: nomi.Netlist, name: str) -> nomi.NodeId fails { std.NotFound } {
+    for o in n.outputs {
+        if o.name == name { return o.node }
+    }
+    fail std.NotFound {}
+}
+
+/// Runs one program from reset until the core traps, with a memory that answers at once.
+/// Returns how many cycles it took.
+priv fn run(c: nomi.Circuit, pins: Pins, p: Program, mut frame: nomi.Frame) -> u64 fails { Wrong } {
+    let state = nomi.State.reset(c)
+    let ram: Vec<u64> = Vec.filled(RAM_WORDS, 0)
+    for i in 0..p.image.len() { ram[i] = p.image[i] }
+    let seen: u64 = 0
+    let cycle: u64 = 0
+    while cycle < CYCLE_LIMIT {
+        // `mem_valid` and the address depend on registers only, so they are right before the
+        // inputs are known. A request needs a second look at the circuit, with its answer.
+        nomi.evaluate(c, state, [0, 0], mut frame)
+        if frame.get(pins.valid) == 1 {
+            let address = frame.get(pins.addr)
+            let strobes = frame.get(pins.wstrb)
+            let at = address >> 2
+            let answer: u64 = 0
+            if strobes == 0 {
+                if at < RAM_WORDS { answer = ram[at] }
+            } else {
+                let selected = nomi.riscv.byte_mask(strobes)
+                let data = frame.get(pins.wdata) & selected
+                let same = seen + 3 <= p.writes.len() && p.writes[seen] == address
+                    && p.writes[seen + 1] == strobes && p.writes[seen + 2] == data
+                if !same { fail Wrong { program: p.name.clone(), cycle } }
+                seen += 3
+                if at < RAM_WORDS { ram[at] = ram[at] & (0xffff_ffff ^ selected) | data }
+            }
+            nomi.evaluate(c, state, [1, answer], mut frame)
+        } else if frame.get(pins.trap) == 1 {
+            if seen != p.writes.len() { break }
+            return cycle
+        }
+        state.advance(c, frame)
+        cycle += 1
+    }
+    fail Wrong { program: p.name.clone(), cycle }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 && args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: nomi.bench_sim FOLDER REPEATS [CORE.json]")
+            return 2
+        }
+        let programs = read_programs(args[0])?
+        let repeats = std.num.parse_u64(args[1])?
+        let core = if args.len() == 3 {
+            let text = std.sys.Fs.read_text(args[2])?
+            nomi.json.decode(text) catch {
+                nomi.json.Mistakes { .. } => {
+                    std.sys.Stdio.eprintln("the circuit file has mistakes")
+                    return 1
+                }
+            }
+        } else {
+            nomi.riscv.build()
+        }
+        let c = nomi.elaborate(move core) catch {
+            nomi.Faults { .. } => {
+                std.sys.Stdio.eprintln("the core is not a valid circuit")
+                return 1
+            }
+        }
+        let n = c.netlist()
+        let pins = Pins {
+            valid: output(n, "mem_valid")?
+            addr: output(n, "mem_addr")?
+            wdata: output(n, "mem_wdata")?
+            wstrb: output(n, "mem_wstrb")?
+            trap: output(n, "trap")?
+        }
+        let frame = nomi.Frame.new(c)
+        let cycles: u64 = 0
+        let writes: u64 = 0
+        for _ in 0..repeats {
+            for p in programs {
+                cycles += run(c, pins, p, mut frame) catch {
+                    Wrong { program, cycle } => {
+                        std.sys.Stdio.write_out("wrong $program in cycle $cycle\n")?
+                        return 1
+                    }
+                }
+                writes += p.writes.len() / 3
+            }
+        }
+        std.sys.Stdio.write_out("ok $cycles $writes\n")?
+        0
+    }
+}

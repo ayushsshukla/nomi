@@ -1,5 +1,5 @@
 /// The nomi workspace: the core library, its engines, and the programs built on them.
 Workspace {
     toolchain: "0.0.28"
-    members: ["pkg/*", "apps/*", "examples/*", "tools/samples", "tools/riscv"]
+    members: ["pkg/*", "apps/*", "examples/*", "tools/samples", "tools/riscv", "bench/sim", "bench/netlist"]
 }
