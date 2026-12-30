@@ -1,0 +1,287 @@
+namespace nomi
+
+/// The faults of a netlist, or none when it is valid.
+priv fn faults_of(move net: Netlist) -> Vec<Fault> {
+    let r = try elaborate(move net)
+    match move r {
+        .Ok(_) => []
+        .Err(f) => f.list
+    }
+}
+
+/// `code@at expected/actual` for each fault, so one assert shows them all.
+priv fn listed(faults: Vec<Fault>) -> str {
+    let parts: Vec<str> = []
+    for f in faults { parts.push("${f.code.text()}@${f.at} ${f.expected}/${f.actual}") }
+    std.text.join(parts, ", ")
+}
+
+test "a valid design keeps its nodes, inputs and registers in declaration order" {
+    let c = elaborate(sample_counter(4))?
+    assert c.order().len() == 4
+    for i in 0..4 { assert c.order()[i].index.to_u64() == i }
+    assert c.inputs().len() == 1
+    assert c.inputs()[0].index == 0
+    assert c.regs().len() == 1
+    assert c.regs()[0].index == 1
+}
+
+test "a width mismatch gives both widths" {
+    let b = Builder.new("t")
+    let x = b.input("x", 8)
+    let y = b.input("y", 4)
+    let sum = b.add(x, y)
+    let _ = b.name(sum, "sum")
+    assert listed(faults_of(b.finish())) == "width_mismatch@sum 8/4"
+}
+
+test "a slice outside its signal is refused" {
+    let b = Builder.new("t")
+    let x = b.input("x", 8)
+    let high = b.slice(x, 8, 4)
+    let _ = b.name(high, "high")
+    let back = b.slice(x, 2, 5)
+    let _ = b.name(back, "back")
+    let top = b.slice(x, 7, 7)
+    let _ = b.name(top, "top")
+    assert listed(faults_of(b.finish())) == "slice_out_of_range@high 7/8, slice_out_of_range@back 5/2"
+}
+
+test "several mistakes are reported together" {
+    let b = Builder.new("t")
+    let x = b.input("x", 8)
+    let wide = b.input("wide", 60)
+    let sel = b.input("sel", 2)
+    let picked = b.mux(sel, x, x)
+    let _ = b.name(picked, "picked")
+    let joined = b.concat(wide, x)
+    let _ = b.name(joined, "joined")
+    let cut = b.zext(x, 4)
+    let _ = b.name(cut, "cut")
+    let same = b.sext(x, 8)
+    let _ = b.name(same, "same")
+    b.check("wide_check", x)
+    b.output_when("out", x, sel)
+    let r = b.reg("r", 8)
+    b.drive_when(r, x, sel)
+    let want: Vec<str> = [
+        "select_not_one_bit@picked 1/2"
+        "too_wide@joined 64/68"
+        "not_wider@cut 8/4"
+        "width_mismatch@r 8/2"
+        "width_mismatch@r 1/8"
+        "width_mismatch@out 1/2"
+        "width_mismatch@wide_check 1/8"
+    ]
+    assert listed(faults_of(b.finish())) == std.text.join(want, ", ")
+}
+
+test "constants and reset values must fit" {
+    let b = Builder.new("t")
+    let k = b.lit(3, 2)
+    let r = b.reg("r", 2)
+    let net = b.finish()
+    net.nodes[k.id.index.to_u64()].op = .Const(4)
+    net.nodes[r.id.index.to_u64()].op = .Reg { reset: 9, next: .None, en: .None }
+    assert listed(faults_of(move net)) == "bad_constant@_0 3/4, bad_constant@r 3/9"
+}
+
+test "result widths are checked" {
+    let b = Builder.new("t")
+    let x = b.input("x", 8)
+    let flipped = b.not(x)
+    let any = b.any(x)
+    let less = b.ltu(x, x)
+    let part = b.slice(x, 3, 0)
+    let pair = b.concat(x, x)
+    let net = b.finish()
+    for w in [flipped, any, less, part, pair] { net.nodes[w.id.index.to_u64()].width = Width(5) }
+    let want = "width_mismatch@_1 8/5, width_mismatch@_2 1/5, width_mismatch@_3 1/5, width_mismatch@_4 4/5, width_mismatch@_5 16/5"
+    assert listed(faults_of(move net)) == want
+}
+
+test "memories check depth, contents and ports" {
+    let b = Builder.new("t")
+    let x = b.input("x", 8)
+    let none = b.mem("none", 8, 0)
+    let _ = b.read(none, x)
+    let small = b.mem("small", 4, 2, [1, 99, 3])
+    b.write(small, x, x, x)
+    let got = b.read(small, x)
+    let _ = b.name(got, "got")
+    let want: Vec<str> = [
+        "bad_address_width@got 1/8"
+        "bad_depth@none 1/0"
+        "bad_depth@small 2/3"
+        "bad_constant@small 15/99"
+        "width_mismatch@small 1/8"
+        "bad_address_width@small 1/8"
+        "width_mismatch@small 4/8"
+    ]
+    assert listed(faults_of(b.finish())) == std.text.join(want, ", ")
+}
+
+test "unknown ids are reported once and cause nothing else" {
+    let b = Builder.new("t")
+    let x = b.input("x", 8)
+    let lost = Wire { id: NodeId { index: 70 }, width: 3 }
+    let sum = b.add(lost, x)
+    let _ = b.name(sum, "sum")
+    let r = b.reg("r", 8)
+    b.drive(r, lost)
+    b.output("out", lost)
+    b.check("held", lost)
+    let net = b.finish()
+    net.nodes.push(Node { name: "word", width: 8, op: .Read { mem: MemId { index: 5 }, addr: x.id } })
+    let want: Vec<str> = [
+        "unknown_node@sum 4/70"
+        "unknown_node@r 4/70"
+        "unknown_memory@word 0/5"
+        "unknown_node@out 4/70"
+        "unknown_node@held 4/70"
+    ]
+    assert listed(faults_of(move net)) == std.text.join(want, ", ")
+}
+
+test "names must be unique" {
+    let b = Builder.new("t")
+    let x = b.input("x", 1)
+    let y = b.input("x", 1)
+    let _ = b.mem("bank", 1, 2)
+    let _ = b.input("bank", 1)
+    b.output("x", x)
+    b.output("q", y)
+    b.output("q", y)
+    b.output("bank", y)
+    b.check("p", x)
+    b.cover("p", x)
+    let want: Vec<str> = [
+        "duplicate_name@x 1/2"
+        "duplicate_name@bank 1/2"
+        "duplicate_name@q 1/2"
+        "duplicate_name@bank 1/2"
+        "duplicate_name@p 1/2"
+    ]
+    assert listed(faults_of(b.finish())) == std.text.join(want, ", ")
+}
+
+test "an output may share a name only with the node it shows" {
+    let b = Builder.new("t")
+    let x = b.input("x", 1)
+    let y = b.input("y", 1)
+    b.output("x", x)
+    b.output("y", x)
+    let _ = y
+    assert listed(faults_of(b.finish())) == "duplicate_name@y 1/2"
+}
+
+/// `a` reads `c`, `b` reads `a`, and `c` reads `b`.
+priv fn ring() -> Netlist {
+    let b = Builder.new("ring")
+    let x = b.input("x", 1)
+    let first = b.and(x, x)
+    let _ = b.name(first, "a")
+    let second = b.or(first, x)
+    let _ = b.name(second, "b")
+    let third = b.xor(x, second)
+    let _ = b.name(third, "c")
+    let net = b.finish()
+    net.nodes[first.id.index.to_u64()].op = .Binary { op: .And, a: x.id, b: third.id }
+    net
+}
+
+test "a loop is reported with its exact path" {
+    let faults = faults_of(ring())
+    assert faults.len() == 1
+    assert faults[0].code is .CombLoop
+    assert faults[0].at == "a"
+    // Each name is read by the next one, and the last is read by the first.
+    assert std.text.join(faults[0].path, " ") == "a b c"
+}
+
+test "a node that reads itself is a loop" {
+    let b = Builder.new("t")
+    let x = b.input("x", 1)
+    let y = b.not(x)
+    let net = b.finish()
+    net.nodes[1].op = .Unary { op: .Not, a: y.id }
+    let faults = faults_of(move net)
+    assert faults.len() == 1
+    assert std.text.join(faults[0].path, " ") == "_1"
+}
+
+test "a register breaks a loop" {
+    let b = Builder.new("t")
+    let r = b.reg("r", 1)
+    let flipped = b.not(r)
+    b.drive(r, flipped)
+    let c = elaborate(b.finish())?
+    assert c.order().len() == 2
+}
+
+test "nodes declared too early are moved after what they read" {
+    let b = Builder.new("t")
+    let x = b.input("x", 1)
+    let early = b.not(x)
+    let late = b.not(x)
+    let net = b.finish()
+    net.nodes[early.id.index.to_u64()].op = .Unary { op: .Not, a: late.id }
+    let c = elaborate(move net)?
+    let at: Vec<str> = []
+    for id in c.order() { at.push("${id.index}") }
+    assert std.text.join(at, " ") == "0 2 1"
+}
+
+test "a long chain is ordered without deep recursion" {
+    let count: u64 = 20000
+    let b = Builder.new("t")
+    let x = b.input("x", 1)
+    for _ in 0..count { let _ = b.not(x) }
+    let net = b.finish()
+    // Each node reads the one declared after it, so the order is the reverse.
+    for i in 1..count { net.nodes[i].op = .Unary { op: .Not, a: NodeId { index: (i + 1).to_u32() } } }
+    let c = elaborate(move net)?
+    assert c.order().len() == count + 1
+    assert c.order()[1].index.to_u64() == count
+    assert c.order()[count].index == 1
+}
+
+priv fn cone_names(c: Circuit, target: str, cycles: u64) -> str {
+    let .Some(id) = c.netlist().find(target) else { return "no target" }
+    let names: Vec<str> = []
+    for n in cone(c, id, cycles) { names.push(c.netlist().node(n).name.clone()) }
+    std.text.join(names, " ")
+}
+
+test "a cone crosses one clock edge per cycle" {
+    let b = Builder.new("t")
+    let x = b.input("x", 1)
+    let go = b.input("go", 1)
+    let _ = b.input("unused", 1)
+    let first = b.reg("first", 1)
+    b.drive_when(first, go, x)
+    let second = b.reg("second", 1)
+    b.drive(second, first)
+    let seen = b.not(second)
+    let _ = b.name(seen, "seen")
+    let c = elaborate(b.finish())?
+    assert cone_names(c, "seen", 0) == "second seen"
+    assert cone_names(c, "seen", 1) == "first second seen"
+    assert cone_names(c, "seen", 2) == "x go first second seen"
+    assert cone_names(c, "seen", std.u64.MAX) == "x go first second seen"
+}
+
+test "a cone reaches a memory's write port one cycle back" {
+    let b = Builder.new("t")
+    let en = b.input("en", 1)
+    let to = b.input("to", 2)
+    let data = b.input("data", 8)
+    let from = b.input("from", 2)
+    let bank = b.mem("bank", 8, 4)
+    b.write(bank, en, to, data)
+    let word = b.read(bank, from)
+    let _ = b.name(word, "word")
+    let c = elaborate(b.finish())?
+    assert cone_names(c, "word", 0) == "from word"
+    assert cone_names(c, "word", 1) == "en to data from word"
+}

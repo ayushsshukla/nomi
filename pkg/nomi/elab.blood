@@ -18,11 +18,286 @@ pub fn Circuit.inputs(c: Circuit) -> [NodeId] { c.inputs.view_of() }
 pub fn Circuit.regs(c: Circuit) -> [NodeId] { c.regs.view_of() }
 
 /// Checks everything and reports all the mistakes at once.
+///
+/// A mistake that only follows from an unknown id is left out. For a memory with several
+/// `init` words that do not fit, only the first is reported.
 pub fn elaborate(move net: Netlist) -> Circuit fails { Faults } {
-    let missing: Vec<Fault> = [Fault { code: .UnknownNode, at: net.name.clone() }]
-    fail Faults { list: move missing }
+    let faults: Vec<Fault> = []
+    for i in 0..net.nodes.len() { check_node(net, net.nodes[i], net.nodes[i].name, mut faults) }
+    for m in net.mems { check_mem(net, m, m.name, mut faults) }
+    for o in net.outputs {
+        let _ = width_of(net, o.node, o.name, mut faults)
+        if o.valid_when is .Some(v) { one_bit(net, v, o.name, mut faults) }
+    }
+    for p in net.properties { one_bit(net, p.cond, p.name, mut faults) }
+    check_names(net, mut faults)
+    let order = sort_nodes(net, mut faults)
+    if !faults.is_empty() { fail Faults { list: move faults } }
+
+    let inputs: Vec<NodeId> = []
+    let regs: Vec<NodeId> = []
+    for i in 0..net.nodes.len() {
+        let id = NodeId { index: i.to_u32() }
+        if net.nodes[i].op is .Input { inputs.push(id) }
+        if net.nodes[i].op is .Reg { .. } { regs.push(id) }
+    }
+    Circuit { net: move net, order: move order, inputs: move inputs, regs: move regs }
+}
+
+/// The width of `id` in bits. An unknown id is reported and gives 0, which `same_width` skips.
+priv fn width_of(net: Netlist, id: NodeId, at: str, mut faults: Vec<Fault>) -> u64 {
+    let count = net.nodes.len()
+    let i = id.index.to_u64()
+    if i < count { return net.nodes[i].width.to_u64() }
+    faults.push(Fault { code: .UnknownNode, at: at.clone(), expected: count, actual: i })
+    0
+}
+
+priv fn same_width(code: FaultCode, at: str, expected: u64, actual: u64, mut faults: Vec<Fault>) {
+    if expected == actual || expected == 0 || actual == 0 { return }
+    faults.push(Fault { code, at: at.clone(), expected, actual })
+}
+
+priv fn one_bit(net: Netlist, id: NodeId, at: str, mut faults: Vec<Fault>) {
+    let w = width_of(net, id, at, mut faults)
+    same_width(.WidthMismatch, at, 1, w, mut faults)
+}
+
+priv fn fits(value: u64, w: Width, at: str, mut faults: Vec<Fault>) -> bool {
+    let most = mask(w)
+    if value <= most { return true }
+    faults.push(Fault { code: .BadConstant, at: at.clone(), expected: most, actual: value })
+    false
+}
+
+priv fn check_node(net: Netlist, n: Node, at: str, mut faults: Vec<Fault>) {
+    let w = n.width.to_u64()
+    match n.op {
+        .Input => {}
+        .Const { value } => {
+            let _ = fits(value, n.width, at, mut faults)
+        }
+        .Reg { reset, next, en } => {
+            let _ = fits(reset, n.width, at, mut faults)
+            if next is .Some(d) {
+                let got = width_of(net, d, at, mut faults)
+                same_width(.WidthMismatch, at, w, got, mut faults)
+            }
+            if en is .Some(e) { one_bit(net, e, at, mut faults) }
+        }
+        .Read { mem, addr } => {
+            let got = width_of(net, addr, at, mut faults)
+            let i = mem.index.to_u64()
+            if i < net.mems.len() {
+                same_width(.WidthMismatch, at, net.mems[i].width.to_u64(), w, mut faults)
+                check_addr(net.mems[i], got, at, mut faults)
+            } else {
+                faults.push(Fault { code: .UnknownMemory, at: at.clone(), expected: net.mems.len(), actual: i })
+            }
+        }
+        .Unary { op, a } => {
+            let got = width_of(net, a, at, mut faults)
+            let want = if op is .Not | .Neg { got } else { 1 }
+            same_width(.WidthMismatch, at, want, w, mut faults)
+        }
+        .Binary { op, a, b } => {
+            let wa = width_of(net, a, at, mut faults)
+            let wb = width_of(net, b, at, mut faults)
+            if !(op is .Shl | .ShrU | .ShrS) { same_width(.WidthMismatch, at, wa, wb, mut faults) }
+            let want = if op is .Eq | .Ne | .LtU | .LtS | .GeU | .GeS { 1 } else { wa }
+            same_width(.WidthMismatch, at, want, w, mut faults)
+        }
+        .Slice { a, hi, lo } => {
+            let wa = width_of(net, a, at, mut faults)
+            let top = hi.to_u64()
+            let low = lo.to_u64()
+            if top < low {
+                faults.push(Fault { code: .SliceOutOfRange, at: at.clone(), expected: low, actual: top })
+            } else if wa != 0 && top >= wa {
+                faults.push(Fault { code: .SliceOutOfRange, at: at.clone(), expected: wa - 1, actual: top })
+            } else {
+                same_width(.WidthMismatch, at, top - low + 1, w, mut faults)
+            }
+        }
+        .Concat { hi, lo } => {
+            let wh = width_of(net, hi, at, mut faults)
+            let wl = width_of(net, lo, at, mut faults)
+            if wh + wl > 64 {
+                faults.push(Fault { code: .TooWide, at: at.clone(), expected: 64, actual: wh + wl })
+            } else if wh != 0 && wl != 0 {
+                same_width(.WidthMismatch, at, wh + wl, w, mut faults)
+            }
+        }
+        .Mux { sel, yes, no } => {
+            let ws = width_of(net, sel, at, mut faults)
+            same_width(.SelectNotOneBit, at, 1, ws, mut faults)
+            let wy = width_of(net, yes, at, mut faults)
+            same_width(.WidthMismatch, at, w, wy, mut faults)
+            let wn = width_of(net, no, at, mut faults)
+            same_width(.WidthMismatch, at, w, wn, mut faults)
+        }
+        .Zext(a) | .Sext(a) => {
+            let got = width_of(net, a, at, mut faults)
+            if w < got { faults.push(Fault { code: .NotWider, at: at.clone(), expected: got, actual: w }) }
+        }
+    }
+}
+
+/// A memory of depth 0 has its own fault, so its address width is not judged.
+priv fn check_addr(m: Mem, got: u64, at: str, mut faults: Vec<Fault>) {
+    if m.depth == 0 { return }
+    same_width(.BadAddressWidth, at, addr_width(m.depth).to_u64(), got, mut faults)
+}
+
+priv fn check_mem(net: Netlist, m: Mem, at: str, mut faults: Vec<Fault>) {
+    if m.depth == 0 {
+        faults.push(Fault { code: .BadDepth, at: at.clone(), expected: 1, actual: 0 })
+    } else if m.init.len() > m.depth {
+        faults.push(Fault { code: .BadDepth, at: at.clone(), expected: m.depth, actual: m.init.len() })
+    }
+    for word in m.init {
+        if !fits(word, m.width, at, mut faults) { break }
+    }
+    if m.write is .Some(port) {
+        one_bit(net, port.en, at, mut faults)
+        let wa = width_of(net, port.addr, at, mut faults)
+        check_addr(m, wa, at, mut faults)
+        let wd = width_of(net, port.data, at, mut faults)
+        same_width(.WidthMismatch, at, m.width.to_u64(), wd, mut faults)
+    }
+}
+
+/// Counts one more use of `name`. Every use after the first is a fault.
+priv fn claim(mut seen: Map<str, u64>, name: str, mut faults: Vec<Fault>) {
+    let uses: u64 = (seen.lookup(name) ?? 0) + 1
+    if uses > 1 { faults.push(Fault { code: .DuplicateName, at: name.clone(), expected: 1, actual: uses }) }
+    seen.insert(name.clone(), uses)
+}
+
+/// Nodes and memories share one set of names, as they do in Verilog.
+/// An output may reuse the name of the node it shows, but no other name.
+priv fn check_names(net: Netlist, mut faults: Vec<Fault>) {
+    let signals: Map<str, u64> = Map.new()
+    for n in net.nodes { claim(mut signals, n.name, mut faults) }
+    for m in net.mems { claim(mut signals, m.name, mut faults) }
+    let outputs: Map<str, u64> = Map.new()
+    for o in net.outputs {
+        claim(mut outputs, o.name, mut faults)
+        let i = o.node.index.to_u64()
+        if i < net.nodes.len() && net.nodes[i].name != o.name && signals.contains(o.name) {
+            faults.push(Fault { code: .DuplicateName, at: o.name.clone(), expected: 1, actual: 2 })
+        }
+    }
+    let properties: Map<str, u64> = Map.new()
+    for p in net.properties { claim(mut properties, p.name, mut faults) }
+}
+
+/// The nodes one node reads in the same cycle: the first `count` entries of `ids`.
+@derive(Copy)
+priv struct Reads { count: u64, ids: [u64; 3] }
+
+priv fn reads_of(op: Op) -> Reads {
+    let r = Reads { count: 0, ids: [0, 0, 0] }
+    op.each_input { id =>
+        r.ids[r.count] = id.index.to_u64()
+        r.count += 1
+    }
+    r
+}
+
+/// Sorts the nodes so that each comes after the ones it reads, keeping declaration order
+/// where it can. The first loop found is reported, and unknown ids are skipped.
+priv fn sort_nodes(net: Netlist, mut faults: Vec<Fault>) -> Vec<NodeId> {
+    let count = net.nodes.len()
+    let order: Vec<NodeId> = Vec.with_capacity(count)
+    // 0 is new, 1 is on the path being walked, 2 is placed.
+    let mark: Vec<u8> = Vec.filled(count, 0)
+    // The path from a node down through what it reads, and how many reads are done at each step.
+    let path: Vec<u64> = []
+    let done: Vec<u64> = []
+    for start in 0..count {
+        if mark[start] != 0 { continue }
+        mark[start] = 1
+        path.push(start)
+        done.push(0)
+        while !path.is_empty() {
+            let top = path.len() - 1
+            let i = path[top]
+            let reads = reads_of(net.nodes[i].op)
+            if done[top] == reads.count {
+                mark[i] = 2
+                order.push(NodeId { index: i.to_u32() })
+                path.truncate(top)
+                done.truncate(top)
+                continue
+            }
+            let next = reads.ids[done[top]]
+            done[top] += 1
+            if next >= count || mark[next] == 2 { continue }
+            if mark[next] == 1 {
+                faults.push(loop_fault(net, path, next))
+                return order
+            }
+            mark[next] = 1
+            path.push(next)
+            done.push(0)
+        }
+    }
+    order
+}
+
+/// Names the loop at the end of `walk`, which starts at `entry`. Each step of `walk` reads the
+/// one after it, so the names go backwards. They start at the node declared first.
+priv fn loop_fault(net: Netlist, walk: Vec<u64>, entry: u64) -> Fault {
+    let ring: Vec<u64> = []
+    let i = walk.len()
+    while i > 0 {
+        i -= 1
+        ring.push(walk[i])
+        if walk[i] == entry { break }
+    }
+    let first: u64 = 0
+    for k in 0..ring.len() {
+        if ring[k] < ring[first] { first = k }
+    }
+    let names: Vec<str> = []
+    for k in 0..ring.len() { names.push(net.nodes[ring[(first + k) % ring.len()]].name.clone()) }
+    Fault { code: .CombLoop, at: names[0].clone(), path: move names }
 }
 
 /// The signals that can affect `target`, looking back through up to `cycles` clock edges.
-/// 0 cycles stays inside the current cycle.
-pub fn cone(_c: Circuit, _target: NodeId, _cycles: u64) -> Vec<NodeId> { [] }
+/// 0 cycles stays inside the current cycle. The ids are sorted and include `target`.
+pub fn cone(c: Circuit, target: NodeId, cycles: u64) -> Vec<NodeId> {
+    let seen: Vec<bool> = Vec.filled(c.net.nodes.len(), false)
+    let now: Vec<NodeId> = [target]
+    let edges: u64 = 0
+    while !now.is_empty() {
+        let earlier: Vec<NodeId> = []
+        while (try now.pop()).ok() is .Some(id) {
+            let i = id.index.to_u64()
+            if seen[i] { continue }
+            seen[i] = true
+            let op = c.net.nodes[i].op
+            op.each_input { from => now.push(from) }
+            if op is .Reg { next, en, .. } {
+                if next is .Some(d) { earlier.push(d) }
+                if en is .Some(e) { earlier.push(e) }
+            }
+            if op is .Read { mem, .. } {
+                if c.net.mems[mem.index.to_u64()].write is .Some(port) {
+                    earlier.push(port.en)
+                    earlier.push(port.addr)
+                    earlier.push(port.data)
+                }
+            }
+        }
+        if edges == cycles { break }
+        edges += 1
+        now = move earlier
+    }
+    let found: Vec<NodeId> = []
+    for i in 0..seen.len() {
+        if seen[i] { found.push(NodeId { index: i.to_u32() }) }
+    }
+    found
+}
