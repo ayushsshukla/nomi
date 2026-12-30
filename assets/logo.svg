@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 3 120 120" role="img" aria-label="nomi logo: a red flea with a chisel for a mouth and a clock wave for a hind leg">
+<path d="M8 110H24V88H40V110H56V78" fill="none" stroke="#E5484D" stroke-width="9" stroke-linejoin="round" stroke-linecap="round"></path>
+<path d="M73 80V110" fill="none" stroke="#E5484D" stroke-width="7" stroke-linecap="round"></path>
+<path d="M85 70L102 65L109 98L96 112Z" fill="#8FA3B5"></path>
+<path d="M96 112L109 98L107 88L92 95Z" fill="#DDE6EE"></path>
+<path d="M22 50C24 26 48 14 70 18C94 22 112 40 110 58C108 74 90 84 68 84C42 84 20 72 22 50Z" fill="#E5484D"></path>
+<path d="M45 26C37 42 38 62 48 78M63 21C56 40 57 62 65 80" fill="none" stroke="#A92E36" stroke-width="4" stroke-linecap="round"></path>
+<circle cx="89" cy="48" r="9" fill="#15131A"></circle><circle cx="92" cy="45" r="3" fill="#F6F0EA"></circle>
+</svg>
