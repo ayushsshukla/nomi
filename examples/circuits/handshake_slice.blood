@@ -1,0 +1,64 @@
+/// One register between a sender and a receiver that agree on each transfer.
+namespace nomi.circuits
+
+/// A pipeline register with a valid/ready handshake. It holds one item and can pass one every cycle.
+///
+/// Inputs: `in_valid`, `in_data`, `out_ready`. Outputs: `in_ready`, `out_valid`, `out_data`.
+/// An item moves on a side when its valid and ready are both 1. `in_ready` depends on `out_ready` in
+/// the same cycle, so this breaks the path of `valid` and `data` but not the path of `ready`.
+pub fn handshake_slice(width: nomi.Width) -> nomi.Netlist {
+    let b = nomi.Builder.new("handshake_slice")
+    let in_valid = b.input("in_valid", 1)
+    let in_data = b.input("in_data", width)
+    let out_ready = b.input("out_ready", 1)
+
+    let held = b.reg("held", 1)
+    let data = b.reg("data", width)
+
+    let vacant = b.not(held)
+    let can_take_w = b.or(vacant, out_ready)
+    let can_take = b.name(can_take_w, "can_take")
+    let taken_w = b.and(in_valid, can_take)
+    let taken = b.name(taken_w, "taken")
+    let not_ready = b.not(out_ready)
+    let stalled_w = b.and(held, not_ready)
+    let stalled = b.name(stalled_w, "stalled")
+    let held_next = b.or(taken, stalled)
+    b.drive(held, held_next)
+    b.drive_when(data, taken, in_data)
+
+    b.output("in_ready", can_take)
+    b.output("out_valid", held)
+    b.output_when("out_data", data, held)
+
+    // What happened in the last cycle, for the checks.
+    let was_stalled = b.reg("was_stalled", 1)
+    b.drive(was_stalled, stalled)
+    let was_taken = b.reg("was_taken", 1)
+    b.drive(was_taken, taken)
+    let last_out = b.reg("last_out", width)
+    let last_out_next = or_zero(mut b, stalled, data)
+    b.drive(last_out, last_out_next)
+    let last_in = b.reg("last_in", width)
+    let last_in_next = or_zero(mut b, taken, in_data)
+    b.drive(last_in, last_in_next)
+
+    let valid_holds = implies(mut b, was_stalled, held)
+    b.check("valid_holds_until_ready", valid_holds)
+    let same_out = b.eq(data, last_out)
+    let data_holds = implies(mut b, was_stalled, same_out)
+    b.check("data_stable_until_ready", data_holds)
+    let same_in = b.eq(data, last_in)
+    let arrived = b.and(held, same_in)
+    let delivered = implies(mut b, was_taken, arrived)
+    b.check("taken_item_appears", delivered)
+    let has_cause = b.or(was_stalled, was_taken)
+    let caused = implies(mut b, held, has_cause)
+    b.check("valid_has_a_cause", caused)
+
+    let two_stalls = b.and(was_stalled, stalled)
+    b.cover("stalls_twice", two_stalls)
+    let back_to_back = b.and(was_taken, taken)
+    b.cover("back_to_back", back_to_back)
+    b.finish()
+}

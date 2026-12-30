@@ -1,0 +1,46 @@
+/// A counter whose output is safe to read from another clock domain.
+namespace nomi.circuits
+
+/// A counter in Gray code: each step changes exactly one bit of `gray`, also when it wraps.
+///
+/// Input: `en`, which steps the counter. Output: `gray`, straight from a register.
+pub fn gray_counter(width: nomi.Width) -> nomi.Netlist {
+    let b = nomi.Builder.new("gray_counter")
+    let en = b.input("en", 1)
+    let count = b.reg("count", width)
+    let code = b.reg("code", width)
+
+    let one = b.lit(1, width)
+    let count_next_w = b.add(count, one)
+    let count_next = b.name(count_next_w, "count_next")
+    let code_next = to_gray(mut b, count_next)
+    b.drive_when(count, en, count_next)
+    b.drive_when(code, en, code_next)
+    b.output("gray", code)
+
+    let stepped = b.reg("stepped", 1)
+    b.drive(stepped, en)
+    let last_code = b.reg("last_code", width)
+    b.drive(last_code, code)
+    let changed = b.xor(code, last_code)
+    let one_changed = exactly_one_bit(mut b, changed)
+    let step_ok = implies(mut b, stepped, one_changed)
+    b.check("one_bit_per_step", step_ok)
+    let none_changed = b.eq_lit(changed, 0)
+    let idle_ok = b.or(stepped, none_changed)
+    b.check("holds_when_idle", idle_ok)
+    let expected = to_gray(mut b, count)
+    let code_ok = b.eq(code, expected)
+    b.check("code_matches_count", code_ok)
+
+    let at_zero = b.eq_lit(count, 0)
+    let wrapped = b.and(stepped, at_zero)
+    b.cover("wraps", wrapped)
+    b.finish()
+}
+
+priv fn to_gray(mut b: nomi.Builder, x: nomi.Wire) -> nomi.Wire {
+    let one = b.lit(1, 1)
+    let half = b.shru(x, one)
+    b.xor(x, half)
+}

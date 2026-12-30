@@ -1,0 +1,86 @@
+/// Shares one resource between several requesters, in turn.
+namespace nomi.circuits
+
+/// A round-robin arbiter for `n` requesters, from 2 to 8.
+///
+/// Input: `req`, one bit for each requester. Output: `grant`, with at most one bit set, in the same
+/// cycle. The search starts at the `turn` register, which moves to just past each winner. A requester
+/// that keeps its bit set is therefore granted within `n` cycles, and each `fair_` check states this.
+/// The fairness counters give `n * n!` reachable states: 96 for 4 requesters, 322,560 for 8.
+pub fn rr_arbiter(n: u64) -> nomi.Netlist
+    requires n >= 2 && n <= 8
+{
+    let b = nomi.Builder.new("rr_arbiter")
+    let bits = n.to_u8()
+    let lanes = nomi.Width(bits)
+    let turn_width = nomi.addr_width(n)
+
+    let req = b.input("req", lanes)
+    let turn = b.reg("turn", turn_width)
+
+    // Rotate so that the requester whose turn it is sits at bit 0, take the lowest set bit,
+    // then rotate back. Joining two copies turns a shift into a rotation.
+    let req_twice = b.concat(req, req)
+    let req_shifted = b.shru(req_twice, turn)
+    let from_turn_w = b.slice(req_shifted, bits - 1, 0)
+    let from_turn = b.name(from_turn_w, "from_turn")
+    let negated = b.neg(from_turn)
+    let first_w = b.and(from_turn, negated)
+    let first = b.name(first_w, "first")
+    let first_twice = b.concat(first, first)
+    let first_shifted = b.shl(first_twice, turn)
+    let granted_w = b.slice(first_shifted, bits * 2 - 1, bits)
+    let granted = b.name(granted_w, "granted")
+
+    let turn_next = turn
+    for i in 0..n {
+        let won = b.bit(granted, i.to_u8())
+        let after = b.lit((i + 1) % n, turn_width)
+        turn_next = b.mux(won, after, turn_next)
+    }
+    b.drive(turn, turn_next)
+
+    b.output("grant", granted)
+
+    let one_winner = at_most_one_bit(mut b, granted)
+    b.check("at_most_one_grant", one_winner)
+    let not_requested = b.not(req)
+    let unasked = b.and(granted, not_requested)
+    let none_unasked = b.eq_lit(unasked, 0)
+    b.check("grant_implies_request", none_unasked)
+    let any_req = b.any(req)
+    let any_grant = b.any(granted)
+    let served = implies(mut b, any_req, any_grant)
+    b.check("request_implies_grant", served)
+    let last = b.lit(n - 1, turn_width)
+    let turn_exists = b.geu(last, turn)
+    b.check("turn_in_range", turn_exists)
+
+    for i in 0..n { check_fair(mut b, req, granted, i, n) }
+    let all_ask = b.all(req)
+    b.cover("all_request", all_ask)
+    let last_wins = b.bit(granted, bits - 1)
+    b.cover("last_wins", last_wins)
+    b.finish()
+}
+
+/// Counts the cycles in a row that requester `i` has asked and lost. Losing `n` times breaks the check.
+priv fn check_fair(mut b: nomi.Builder, req: nomi.Wire, granted: nomi.Wire, i: u64, n: u64) {
+    let lost = b.reg("lost_$i", nomi.addr_width(n))
+    let asks = b.bit(req, i.to_u8())
+    let wins = b.bit(granted, i.to_u8())
+    let no_win = b.not(wins)
+    let loses = b.and(asks, no_win)
+    let one = b.lit(1, lost.width)
+    let bumped = b.add(lost, one)
+    let next = or_zero(mut b, loses, bumped)
+    b.drive(lost, next)
+
+    let limit = b.lit(n - 1, lost.width)
+    let may_lose = b.ltu(lost, limit)
+    let fair = implies(mut b, loses, may_lose)
+    b.check("fair_$i", fair)
+    // The limit is exact: a requester can lose `n - 1` times before it wins.
+    let longest = b.eq(lost, limit)
+    b.cover("longest_wait_$i", longest)
+}
