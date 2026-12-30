@@ -1,0 +1,58 @@
+/// Looks for broken checks with nomi's own engines. Neither result is a proof.
+namespace nomi.riscv
+
+/// One instruction of each kind, a few that trap, and small offsets that keep programs going.
+priv fn instruction_words() -> Vec<u64> {
+    [
+        0x0010_0093 // addi x1, x0, 1
+        0xfff0_8113 // addi x2, x1, -1
+        0x0020_81b3 // add x3, x1, x2
+        0x4020_81b3 // sub x3, x1, x2
+        0x0020_c033 // xor x0, x1, x2, which must leave x0 alone
+        0x4010_d213 // srai x4, x1, 1
+        0x0020_92b3 // sll x5, x1, x2
+        0x0020_a333 // slt x6, x1, x2
+        0x8000_00b7 // lui x1, 0x80000
+        0x0000_1097 // auipc x1, 1
+        0x0000_2083 // lw x1, 0(x0)
+        0x0010_0103 // lb x2, 1(x0)
+        0x0000_d183 // lhu x3, 0(x1)
+        0x0010_2223 // sw x1, 4(x0)
+        0x0020_01a3 // sb x2, 3(x0)
+        0x0010_1323 // sh x1, 6(x0)
+        0x0010_2123 // sw x1, 2(x0), misaligned
+        0x0080_00ef // jal x1, 8
+        0x0060_006f // jal x0, 6, misaligned
+        0x0040_8067 // jalr x0, 4(x1)
+        0x0020_8463 // beq x1, x2, 8
+        0x0020_9363 // bne x1, x2, 6, misaligned when taken
+        0x0ff0_000f // fence
+        0x0010_0073 // ebreak
+        0x0000_0000 // not an instruction
+    ]
+}
+
+test "random instructions break no check" {
+    let core = nomi.elaborate(build())?
+    let words = nomi.check.Choice { port: "mem_rdata", values: instruction_words() }
+    let r = nomi.check.fuzz(core, nomi.check.Options { choices: [move words], runs: 200, cycles: 200 })
+    assert r.checks == 14
+    assert r.verdict is .Sampled { .. }
+    assert r.missed_covers().is_empty()
+}
+
+test "random bus values break no check" {
+    let core = nomi.elaborate(build())?
+    let r = nomi.check.fuzz(core, nomi.check.Options { runs: 500, cycles: 60 })
+    assert r.verdict is .Sampled { .. }
+}
+
+test "no short run of these instructions breaks a check" {
+    let core = nomi.elaborate(build())?
+    let words = nomi.check.Choice { port: "mem_rdata", values: instruction_words() }
+    let r = nomi.check.prove(core, nomi.check.Options { choices: [move words], max_depth: .Some(12), max_states: 20_000 })
+    assert r.checks == 14
+    // Long enough for reset and two instructions that access no data.
+    let .Bounded { depth, .. } = r.verdict else { return std.test.fail_msg(r.text()) }
+    assert depth >= 11
+}
