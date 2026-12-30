@@ -1,0 +1,133 @@
+/// The netlist: one flat list of nodes, plus memories, outputs and properties.
+/// It is editable and may be wrong. `elaborate` turns it into a `Circuit` that is known to be valid.
+namespace nomi
+
+/// A node's position in `Netlist.nodes`. Ids can change between edits; names do not.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId { pub index: u32 }
+
+/// A memory's position in `Netlist.mems`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct MemId { pub index: u32 }
+
+/// The reductions give 1 bit. `Not` and `Neg` keep the width.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp { Not, Neg, AndAll, OrAll, XorAll }
+
+/// Comparisons give 1 bit. Everything else keeps the width of `a` and wraps.
+/// A shift by the width or more gives 0, or copies of the sign bit for `ShrS`.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp { And, Or, Xor, Add, Sub, Mul, Eq, Ne, LtU, LtS, GeU, GeS, Shl, ShrU, ShrS }
+
+/// What a node computes.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    /// Driven from outside each cycle.
+    Input
+    /// A constant. Bits above the node's width must be 0.
+    Const { value: u64 }
+    /// Holds `reset` after reset, then takes `next` on each clock edge where `en` is 1.
+    /// With no `next` it keeps its value.
+    Reg { reset: u64, next: Option<NodeId>, en: Option<NodeId> }
+    /// Reads a memory in the same cycle, and sees the contents from before this cycle's write.
+    Read { mem: MemId, addr: NodeId }
+    Unary { op: UnaryOp, a: NodeId }
+    Binary { op: BinaryOp, a: NodeId, b: NodeId }
+    /// Bits `hi` down to `lo` of `a`, both included.
+    Slice { a: NodeId, hi: u8, lo: u8 }
+    /// `hi` above `lo`.
+    Concat { hi: NodeId, lo: NodeId }
+    /// `yes` when `sel` is 1, otherwise `no`.
+    Mux { sel: NodeId, yes: NodeId, no: NodeId }
+    /// Widens `a` with zeros.
+    Zext { a: NodeId }
+    /// Widens `a` with copies of its top bit.
+    Sext { a: NodeId }
+}
+
+/// One signal. Every node has a unique name.
+pub struct Node {
+    pub name: str
+    pub width: Width
+    pub op: Op
+}
+
+/// A memory's single write port: `data` is stored at `addr` on each clock edge where `en` is 1.
+@derive(Copy, Eq)
+pub struct Write {
+    pub en: NodeId
+    pub addr: NodeId
+    pub data: NodeId
+}
+
+/// `depth` words of `width` bits. Entries past the end of `init` start at 0.
+/// A read past `depth` gives 0, and a write past it does nothing.
+pub struct Mem {
+    pub name: str
+    pub width: Width
+    pub depth: u64
+    pub init: Vec<u64>
+    pub write: Option<Write>
+}
+
+/// A named output. When `valid_when` is set, the value means something only while that signal is 1.
+pub struct Output {
+    pub name: str
+    pub node: NodeId
+    pub valid_when: Option<NodeId>
+}
+
+/// `Check` must always hold, `Assume` limits the inputs, and `Cover` must be reachable.
+@derive(Copy, Eq, Show)
+pub enum PropertyKind { Check, Assume, Cover }
+
+/// A named 1-bit condition about the design.
+pub struct Property {
+    pub name: str
+    pub kind: PropertyKind
+    pub cond: NodeId
+}
+
+/// A design under construction.
+pub struct Netlist {
+    pub name: str
+    pub nodes: Vec<Node>
+    pub mems: Vec<Mem>
+    pub outputs: Vec<Output>
+    pub properties: Vec<Property>
+}
+
+/// The nodes `op` reads in the same cycle, passed to `visit` in order.
+/// A register's `next` and `en` are not included, because they are read at the clock edge.
+pub fn Op.each_input(op: Op, visit: NodeId -> ()) {
+    match op {
+        .Input | .Const { .. } | .Reg { .. } => {}
+        .Read { addr, .. } => visit(addr)
+        .Unary { a, .. } | .Slice { a, .. } => visit(a)
+        .Zext(a) | .Sext(a) => visit(a)
+        .Binary { a, b, .. } => {
+            visit(a)
+            visit(b)
+        }
+        .Concat { hi, lo } => {
+            visit(hi)
+            visit(lo)
+        }
+        .Mux { sel, yes, no } => {
+            visit(sel)
+            visit(yes)
+            visit(no)
+        }
+    }
+}
+
+/// The node called `name`.
+pub fn Netlist.find(n: Netlist, name: str) -> Option<NodeId> {
+    for i in 0..n.nodes.len() {
+        if n.nodes[i].name == name { return .Some(NodeId { index: i.to_u32() }) }
+    }
+    .None
+}
+
+/// The node behind `id`. Traps when `id` belongs to another netlist.
+pub fn Netlist.node(n: Netlist, id: NodeId) -> view Node { n.nodes[id.index.to_u64()] }

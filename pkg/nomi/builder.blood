@@ -1,0 +1,159 @@
+/// Builds a netlist one signal at a time.
+///
+/// Building never fails. Mistakes such as mismatched widths are found by `elaborate`,
+/// which reports all of them together.
+namespace nomi
+
+/// A signal in a circuit being built.
+@derive(Copy, Eq)
+pub struct Wire { pub id: NodeId, pub width: Width }
+
+pub struct Builder { priv net: Netlist }
+
+pub fn Builder.new(name: str) -> Builder {
+    Builder { net: Netlist { name: name.clone(), nodes: [], mems: [], outputs: [], properties: [] } }
+}
+
+/// Ends building and returns the netlist.
+pub fn Builder.finish(move b: Builder) -> Netlist { b.net }
+
+priv fn Builder.push(mut b: Builder, name: str, width: Width, op: Op) -> Wire {
+    let id = NodeId { index: b.net.nodes.len().to_u32() }
+    let named = if name.is_empty() { "_${id.index}" } else { name.clone() }
+    b.net.nodes.push(Node { name: named, width, op })
+    Wire { id, width }
+}
+
+/// An input port.
+pub fn Builder.input(mut b: Builder, name: str, width: Width) -> Wire { b.push(name, width, .Input) }
+
+/// A constant. `value` is cut to `width`.
+pub fn Builder.lit(mut b: Builder, value: u64, width: Width) -> Wire {
+    b.push("", width, .Const(value & mask(width)))
+}
+
+/// A register. Give it a next value with `drive`.
+pub fn Builder.reg(mut b: Builder, name: str, width: Width, reset: u64 = 0) -> Wire {
+    b.push(name, width, .Reg { reset: reset & mask(width), next: .None, en: .None })
+}
+
+/// Sets what `reg` takes on every clock edge.
+pub fn Builder.drive(mut b: Builder, reg: Wire, next: Wire) { b.connect(reg, next, .None) }
+
+/// Sets what `reg` takes on clock edges where `en` is 1. Otherwise it keeps its value.
+pub fn Builder.drive_when(mut b: Builder, reg: Wire, en: Wire, next: Wire) { b.connect(reg, next, .Some(en.id)) }
+
+priv fn Builder.connect(mut b: Builder, reg: Wire, next: Wire, en: Option<NodeId>) {
+    let at = reg.id.index.to_u64()
+    if b.net.nodes[at].op is .Reg { reset, .. } {
+        b.net.nodes[at].op = .Reg { reset, next: .Some(next.id), en }
+    }
+}
+
+/// Gives a signal a name that appears in traces, errors and Verilog.
+pub fn Builder.name(mut b: Builder, w: Wire, name: str) -> Wire {
+    b.net.nodes[w.id.index.to_u64()].name = name.clone()
+    w
+}
+
+priv fn Builder.un(mut b: Builder, op: UnaryOp, a: Wire, width: Width) -> Wire {
+    b.push("", width, .Unary { op, a: a.id })
+}
+
+priv fn Builder.bin(mut b: Builder, op: BinaryOp, a: Wire, c: Wire, width: Width) -> Wire {
+    b.push("", width, .Binary { op, a: a.id, b: c.id })
+}
+
+pub fn Builder.not(mut b: Builder, a: Wire) -> Wire { b.un(.Not, a, a.width) }
+pub fn Builder.neg(mut b: Builder, a: Wire) -> Wire { b.un(.Neg, a, a.width) }
+/// 1 when every bit is 1.
+pub fn Builder.all(mut b: Builder, a: Wire) -> Wire { b.un(.AndAll, a, 1) }
+/// 1 when any bit is 1.
+pub fn Builder.any(mut b: Builder, a: Wire) -> Wire { b.un(.OrAll, a, 1) }
+/// 1 when an odd number of bits are 1.
+pub fn Builder.parity(mut b: Builder, a: Wire) -> Wire { b.un(.XorAll, a, 1) }
+
+pub fn Builder.and(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.And, x, y, x.width) }
+pub fn Builder.or(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.Or, x, y, x.width) }
+pub fn Builder.xor(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.Xor, x, y, x.width) }
+pub fn Builder.add(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.Add, x, y, x.width) }
+pub fn Builder.sub(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.Sub, x, y, x.width) }
+pub fn Builder.mul(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.Mul, x, y, x.width) }
+pub fn Builder.eq(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.Eq, x, y, 1) }
+pub fn Builder.ne(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.Ne, x, y, 1) }
+pub fn Builder.ltu(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.LtU, x, y, 1) }
+pub fn Builder.lts(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.LtS, x, y, 1) }
+pub fn Builder.geu(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.GeU, x, y, 1) }
+pub fn Builder.ges(mut b: Builder, x: Wire, y: Wire) -> Wire { b.bin(.GeS, x, y, 1) }
+/// Shifts take an amount of any width.
+pub fn Builder.shl(mut b: Builder, x: Wire, amount: Wire) -> Wire { b.bin(.Shl, x, amount, x.width) }
+pub fn Builder.shru(mut b: Builder, x: Wire, amount: Wire) -> Wire { b.bin(.ShrU, x, amount, x.width) }
+pub fn Builder.shrs(mut b: Builder, x: Wire, amount: Wire) -> Wire { b.bin(.ShrS, x, amount, x.width) }
+
+/// `x == value`.
+pub fn Builder.eq_lit(mut b: Builder, x: Wire, value: u64) -> Wire {
+    let k = b.lit(value, x.width)
+    b.eq(x, k)
+}
+
+/// Bits `hi` down to `lo`. An impossible range is reported by `elaborate`.
+pub fn Builder.slice(mut b: Builder, a: Wire, hi: u8, lo: u8) -> Wire {
+    let w = if hi >= lo && hi - lo < 64 { Width(hi - lo + 1) } else { Width(1) }
+    b.push("", w, .Slice { a: a.id, hi, lo })
+}
+
+/// One bit of `a`.
+pub fn Builder.bit(mut b: Builder, a: Wire, i: u8) -> Wire { b.slice(a, i, i) }
+
+/// `hi` above `lo`. A result over 64 bits is reported by `elaborate`.
+pub fn Builder.concat(mut b: Builder, hi: Wire, lo: Wire) -> Wire {
+    let total: u64 = hi.width.to_u64() + lo.width.to_u64()
+    let w = if total <= 64 { Width(total.to_u8()) } else { Width(64) }
+    b.push("", w, .Concat { hi: hi.id, lo: lo.id })
+}
+
+pub fn Builder.zext(mut b: Builder, a: Wire, width: Width) -> Wire { b.push("", width, .Zext(a.id)) }
+pub fn Builder.sext(mut b: Builder, a: Wire, width: Width) -> Wire { b.push("", width, .Sext(a.id)) }
+
+/// `yes` when `sel` is 1, otherwise `no`.
+pub fn Builder.mux(mut b: Builder, sel: Wire, yes: Wire, no: Wire) -> Wire {
+    b.push("", yes.width, .Mux { sel: sel.id, yes: yes.id, no: no.id })
+}
+
+/// A memory that starts with `init`, then zeros. It has one write port and any number of reads.
+pub fn Builder.mem(mut b: Builder, name: str, width: Width, depth: u64, move init: Vec<u64> = []) -> MemId {
+    let id = MemId { index: b.net.mems.len().to_u32() }
+    b.net.mems.push(Mem { name: name.clone(), width, depth, init: move init, write: .None })
+    id
+}
+
+/// Reads `mem` in the same cycle. Put a register after it for a clocked read.
+pub fn Builder.read(mut b: Builder, mem: MemId, addr: Wire) -> Wire {
+    let w = b.net.mems[mem.index.to_u64()].width
+    b.push("", w, .Read { mem, addr: addr.id })
+}
+
+/// Sets the write port of `mem`.
+pub fn Builder.write(mut b: Builder, mem: MemId, en: Wire, addr: Wire, data: Wire) {
+    b.net.mems[mem.index.to_u64()].write = .Some(Write { en: en.id, addr: addr.id, data: data.id })
+}
+
+pub fn Builder.output(mut b: Builder, name: str, w: Wire) {
+    b.net.outputs.push(Output { name: name.clone(), node: w.id, valid_when: .None })
+}
+
+/// An output that means something only while `valid` is 1.
+pub fn Builder.output_when(mut b: Builder, name: str, w: Wire, valid: Wire) {
+    b.net.outputs.push(Output { name: name.clone(), node: w.id, valid_when: .Some(valid.id) })
+}
+
+/// States that `cond` is 1 in every reachable cycle.
+pub fn Builder.check(mut b: Builder, name: str, cond: Wire) { b.property(name, .Check, cond) }
+/// Limits the inputs to cycles where `cond` is 1.
+pub fn Builder.assume(mut b: Builder, name: str, cond: Wire) { b.property(name, .Assume, cond) }
+/// States that `cond` can be 1 in some reachable cycle.
+pub fn Builder.cover(mut b: Builder, name: str, cond: Wire) { b.property(name, .Cover, cond) }
+
+priv fn Builder.property(mut b: Builder, name: str, kind: PropertyKind, cond: Wire) {
+    b.net.properties.push(Property { name: name.clone(), kind, cond: cond.id })
+}

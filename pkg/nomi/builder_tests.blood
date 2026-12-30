@@ -1,0 +1,36 @@
+namespace nomi
+
+/// A counter that counts while `en` is 1.
+pub fn sample_counter(width: Width) -> Netlist {
+    let b = Builder.new("counter")
+    let en = b.input("en", 1)
+    let count = b.reg("count", width)
+    let one = b.lit(1, width)
+    let bumped = b.add(count, one)
+    b.drive_when(count, en, bumped)
+    b.output("q", count)
+    b.finish()
+}
+
+test "a counter builds the expected nodes" {
+    let n = sample_counter(4)
+    assert n.nodes.len() == 4
+    let .Some(id) = n.find("count") else { return }
+    assert n.node(id).width.to_u64() == 4
+    assert n.node(id).op is .Reg { next: .Some(_), en: .Some(_), .. }
+    assert n.outputs[0].name == "q"
+}
+
+test "nested calls build in argument order" {
+    let b = Builder.new("nested")
+    let x = b.input("x", 8)
+    let y = b.input("y", 8)
+    let low = b.lit(3, 8)
+    let sum = b.add(x, y)
+    let z = b.name(sum, "z")
+    let out = b.and(z, low)
+    b.output("out", out)
+    let n = b.finish()
+    assert n.find("z") is .Some(_)
+    assert n.node(out.id).op is .Binary { op: .And, .. }
+}
