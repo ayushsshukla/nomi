@@ -1,8 +1,8 @@
 /// Proves checks by visiting every reachable state.
 namespace nomi.check
 
-/// The most 64-bit words the kept states may use, about 500 MB.
-priv const MAX_WORDS: u64 = 1 << 26
+/// States are numbered with 32 bits.
+priv const MOST_STATES: u64 = 0xffff_fffe
 
 /// Tries every legal input in every state reachable from reset, nearest states first.
 ///
@@ -65,9 +65,10 @@ priv fn explore(c: nomi.Circuit, opts: Options, rows: Rows, restricted: bool, mo
     let first = place_of(states, key)
     add_state(mut states, first, key, 0, 0, 0)
 
-    let room = MAX_WORDS / packing.stride
+    let fits = opts.max_words / packing.stride
+    let room = if fits < MOST_STATES { fits } else { MOST_STATES }
     let most = if opts.max_states < room { opts.max_states } else { room }
-    let full: StopReason = if opts.max_states < room { .MaxStates } else { .MaxMemory }
+    let full: StopReason = if opts.max_states <= room { .MaxStates } else { .MaxMemory }
     // Why some state was left out, and the length of the runs that were covered before that.
     let stop: Option<StopReason> = .None
     let covered: u64 = 0

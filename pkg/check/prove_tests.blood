@@ -68,7 +68,7 @@ test "a state where the assumptions allow nothing is counted" {
     let found = prove(nomi.elaborate(b.finish())?)
     assert found.is_proved()
     assert found.dead_ends == 1
-    assert found.text().contains("In 1 reachable states")
+    assert found.text().contains("In 1 reachable state the")
 }
 
 test "a search that stops early says so" {
@@ -81,6 +81,28 @@ test "a search that stops early says so" {
     let short = prove(c, Options { max_steps: 5 })
     assert short.verdict == .Bounded { states: 3, depth: 2, reason: .MaxSteps }
     assert !short.is_proved()
+}
+
+test "the memory limit stops a search and says so" {
+    // 128 bits of registers, so 2 words for each state.
+    let b = nomi.Builder.new("two_words")
+    let on = b.input("on", 1)
+    let low = b.reg("low", 64)
+    let high = b.reg("high", 64)
+    let one = b.lit(1, 64)
+    let up = b.add(low, one)
+    b.drive_when(low, on, up)
+    b.drive_when(high, on, low)
+    let top = b.lit(9, 64)
+    let small = b.ltu(low, top)
+    b.check("small", small)
+    let c = nomi.elaborate(b.finish())?
+    let r = prove(c, max_words: 10)
+    assert r.verdict == .Bounded { states: 5, depth: 5, reason: .MaxMemory }
+    assert r.text() == "Not proved: 1 check held in all runs of 5 cycles over 5 states, stopped by the memory limit."
+    // A tighter state limit is the one that is named.
+    assert prove(c, max_words: 10, max_states: 5).verdict is .Bounded { reason: .MaxStates, .. }
+    assert prove(c, max_words: 20).verdict is .Violated { cycle: 9, .. }
 }
 
 test "limits that are never met do not weaken a proof" {

@@ -9,6 +9,9 @@ pub struct Choice { pub port: str, pub values: Vec<u64> }
 pub struct Options {
     /// `prove` keeps at most this many states.
     pub max_states: u64 = 1_000_000
+    /// `prove` keeps at most this many 64-bit words of states, about 500 MB. A state takes the
+    /// bits of its registers and written memories, rounded up to whole words.
+    pub max_words: u64 = 67_108_864
     /// `prove` checks states up to this many clock edges after reset. `.None` for no limit.
     pub max_depth: Option<u64> = .None
     /// `prove` tries at most this many pairs of a state and an input.
@@ -134,7 +137,7 @@ priv fn stop_text(reason: StopReason) -> str {
 
 priv fn unknown_text(reason: UnknownReason) -> str {
     match reason {
-        .InputsTooWide { bits, most } => "the inputs need $bits bits and the limit is $most"
+        .InputsTooWide { bits, most } => "the inputs need ${count_text(bits, "bit")} and the limit is $most"
         .NoLegalInput => "the assumptions allow no input at reset"
         .NoLegalInputFound => "no random input met the assumptions at reset"
         .NothingToCheck => "the circuit has no checks and no covers"
@@ -143,14 +146,17 @@ priv fn unknown_text(reason: UnknownReason) -> str {
     }
 }
 
+/// A number and what it counts, such as `1 check` or `3 checks`.
+priv fn count_text(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
 /// The report in one short paragraph.
 pub fn Report.text(r: Report) -> str {
     let out = match r.verdict {
-        .Proved { states, .. } if r.checks == 0 => "Nothing was proved, because there are no checks. All $states reachable states were visited."
-        .Proved { states, depth } => "Proved ${r.checks} checks over all $states reachable states, up to $depth clock edges from reset."
-        .Bounded { states, depth, reason } => "Not proved: ${r.checks} checks held in all runs of $depth cycles over $states states, stopped by ${stop_text(reason)}."
-        .Sampled { runs, cycles } => "Not proved: ${r.checks} checks held in $runs random runs, $cycles cycles in total."
-        .Violated { property, cycle, .. } => "Violated: $property is 0 in cycle $cycle."
+        .Proved { states, .. } if r.checks == 0 => "Nothing was proved, because there are no checks. Every reachable state was visited, ${count_text(states, "state")} in all."
+        .Proved { states, depth } => "Proved ${count_text(r.checks, "check")} over every reachable state: ${count_text(states, "state")}, up to ${count_text(depth, "clock edge")} from reset."
+        .Bounded { states, depth, reason } => "Not proved: ${count_text(r.checks, "check")} held in all runs of ${count_text(depth, "cycle")} over ${count_text(states, "state")}, stopped by ${stop_text(reason)}."
+        .Sampled { runs, cycles } => "Not proved: ${count_text(r.checks, "check")} held in ${count_text(runs, "random run")}, ${count_text(cycles, "cycle")} in total."
+        .Violated { property, cycle, .. } => "Violated: check $property fails in cycle $cycle."
         .Unknown(reason) => "Unknown: ${unknown_text(reason)}."
     }
     for c in r.covers {
@@ -160,6 +166,6 @@ pub fn Report.text(r: Report) -> str {
             .NotReached => out.push(" Cover ${c.name} was not reached.")
         }
     }
-    if r.dead_ends > 0 { out.push(" In ${r.dead_ends} reachable states the assumptions allow no input.") }
+    if r.dead_ends > 0 { out.push(" In ${count_text(r.dead_ends, "reachable state")} the assumptions allow no input.") }
     out
 }
