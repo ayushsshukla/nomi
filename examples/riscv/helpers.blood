@@ -1,0 +1,38 @@
+/// Small building blocks shared by the parts of the core.
+namespace nomi.riscv
+
+/// 1 when any of these 1-bit signals is 1.
+pub fn any_of(mut b: nomi.Builder, wires: [nomi.Wire]) -> nomi.Wire {
+    let sum = wires[0]
+    for i in 1..wires.len() { sum = b.or(sum, wires[i]) }
+    sum
+}
+
+/// The entry of `choices` at `index`. There must be one for every value of `index`.
+pub fn choose(mut b: nomi.Builder, index: nomi.Wire, choices: [nomi.Wire]) -> nomi.Wire {
+    let level: Vec<nomi.Wire> = choices.to_vec()
+    for i in 0..index.width {
+        let sel = b.bit(index, i)
+        let half: Vec<nomi.Wire> = []
+        for k in 0..level.len() / 2 { half.push(b.mux(sel, level[2 * k + 1], level[2 * k])) }
+        level = move half
+    }
+    level[0]
+}
+
+/// Picks by access size, from the low two bits of `funct3`.
+pub fn by_size(mut b: nomi.Builder, funct3: nomi.Wire, byte: nomi.Wire, half: nomi.Wire, word: nomi.Wire) -> nomi.Wire {
+    let is_half = b.bit(funct3, 0)
+    let is_word = b.bit(funct3, 1)
+    b.mux(is_word, word, b.mux(is_half, half, byte))
+}
+
+/// Bits `hi` down to `lo` of `from`, with a name for traces.
+pub fn bits(mut b: nomi.Builder, name: str, from: nomi.Wire, hi: u8, lo: u8) -> nomi.Wire {
+    b.name(b.slice(from, hi, lo), name)
+}
+
+/// 1 when `x` is `value`, with a name for traces.
+pub fn named_eq(mut b: nomi.Builder, name: str, x: nomi.Wire, value: u64) -> nomi.Wire {
+    b.name(b.eq_lit(x, value), name)
+}

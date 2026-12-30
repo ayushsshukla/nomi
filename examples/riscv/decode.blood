@@ -1,0 +1,118 @@
+/// Splits an RV32I instruction into its fields and says what kind it is.
+namespace nomi.riscv
+
+/// What the rest of the core needs to know about the current instruction.
+pub struct Decoded {
+    pub lui: nomi.Wire
+    pub auipc: nomi.Wire
+    pub jal: nomi.Wire
+    pub jalr: nomi.Wire
+    pub branch: nomi.Wire
+    pub load: nomi.Wire
+    pub store: nomi.Wire
+    /// An operation between a register and the immediate.
+    pub alu_imm: nomi.Wire
+    /// An operation between two registers.
+    pub alu_reg: nomi.Wire
+    /// 0 for ECALL, EBREAK and every encoding that is not RV32I.
+    pub legal: nomi.Wire
+    /// The instruction puts a result in `rd`.
+    pub writes_rd: nomi.Wire
+    pub rd: nomi.Wire
+    pub rs1: nomi.Wire
+    pub rs2: nomi.Wire
+    pub funct3: nomi.Wire
+    /// Bit 30, which picks SUB over ADD and arithmetic over logical right shifts.
+    pub alternate: nomi.Wire
+    /// The immediate for this kind of instruction, widened to 32 bits.
+    pub imm: nomi.Wire
+}
+
+pub fn decode(mut b: nomi.Builder, instr: nomi.Wire) -> Decoded {
+    let opcode = bits(mut b, "opcode", instr, 6, 0)
+    let funct3 = bits(mut b, "funct3", instr, 14, 12)
+    let funct7 = bits(mut b, "funct7", instr, 31, 25)
+    let lui = named_eq(mut b, "is_lui", opcode, 0b011_0111)
+    let auipc = named_eq(mut b, "is_auipc", opcode, 0b001_0111)
+    let jal = named_eq(mut b, "is_jal", opcode, 0b110_1111)
+    let jalr = named_eq(mut b, "is_jalr", opcode, 0b110_0111)
+    let branch = named_eq(mut b, "is_branch", opcode, 0b110_0011)
+    let load = named_eq(mut b, "is_load", opcode, 0b000_0011)
+    let store = named_eq(mut b, "is_store", opcode, 0b010_0011)
+    let alu_imm = named_eq(mut b, "is_alu_imm", opcode, 0b001_0011)
+    let alu_reg = named_eq(mut b, "is_alu_reg", opcode, 0b011_0011)
+    let fence = named_eq(mut b, "is_fence", opcode, 0b000_1111)
+
+    let known = any_of(mut b, [
+        lui
+        auipc
+        jal
+        b.and(any_of(mut b, [jalr, fence]), b.eq_lit(funct3, 0))
+        b.and(branch, branch_is_legal(mut b, funct3))
+        b.and(load, load_is_legal(mut b, funct3))
+        b.and(store, b.ltu(funct3, b.lit(3, 3)))
+        b.and(alu_imm, alu_imm_is_legal(mut b, funct3, funct7))
+        b.and(alu_reg, alu_reg_is_legal(mut b, funct3, funct7))
+    ])
+    let writes = any_of(mut b, [lui, auipc, jal, jalr, load, alu_imm, alu_reg])
+    Decoded {
+        lui, auipc, jal, jalr, branch, load, store, alu_imm, alu_reg, funct3
+        legal: b.name(known, "legal")
+        writes_rd: b.name(writes, "writes_rd")
+        rd: bits(mut b, "rd", instr, 11, 7)
+        rs1: bits(mut b, "rs1", instr, 19, 15)
+        rs2: bits(mut b, "rs2", instr, 24, 20)
+        alternate: bits(mut b, "alternate", instr, 30, 30)
+        imm: immediate(mut b, instr, any_of(mut b, [lui, auipc]), jal, branch, store)
+    }
+}
+
+/// Picks and widens the immediate. Loads, JALR and register-immediate operations use the I form.
+priv fn immediate(mut b: nomi.Builder, instr: nomi.Wire, upper: nomi.Wire, jal: nomi.Wire, branch: nomi.Wire, store: nomi.Wire) -> nomi.Wire {
+    let zero = b.lit(0, 1)
+    let high7 = b.slice(instr, 31, 25)
+    let low5 = b.slice(instr, 11, 7)
+    let i = b.sext(b.slice(instr, 31, 20), 32)
+    let s = b.sext(b.concat(high7, low5), 32)
+    // Branch and jump offsets are scattered over the word, and their bit 0 is always 0.
+    let b_top = b.concat(b.bit(instr, 31), b.bit(instr, 7))
+    let b_low = b.concat(b.concat(b.slice(instr, 30, 25), b.slice(instr, 11, 8)), zero)
+    let j_top = b.concat(b.concat(b.bit(instr, 31), b.slice(instr, 19, 12)), b.bit(instr, 20))
+    let j_low = b.concat(b.slice(instr, 30, 21), zero)
+    let branch_offset = b.sext(b.concat(b_top, b_low), 32)
+    let jump_offset = b.sext(b.concat(j_top, j_low), 32)
+    let u = b.concat(b.slice(instr, 31, 12), b.lit(0, 12))
+    let picked = b.mux(upper, u, b.mux(jal, jump_offset, b.mux(branch, branch_offset, b.mux(store, s, i))))
+    b.name(picked, "imm")
+}
+
+/// All of them except 2 and 3.
+priv fn branch_is_legal(mut b: nomi.Builder, funct3: nomi.Wire) -> nomi.Wire {
+    b.ne(b.slice(funct3, 2, 1), b.lit(1, 2))
+}
+
+/// LB, LH, LW, LBU and LHU.
+priv fn load_is_legal(mut b: nomi.Builder, funct3: nomi.Wire) -> nomi.Wire {
+    any_of(mut b, [
+        b.ltu(funct3, b.lit(3, 3))
+        b.eq_lit(funct3, 4)
+        b.eq_lit(funct3, 5)
+    ])
+}
+
+/// Only shifts use the bits above the shift amount, and only SRAI may set bit 30.
+priv fn alu_imm_is_legal(mut b: nomi.Builder, funct3: nomi.Wire, funct7: nomi.Wire) -> nomi.Wire {
+    let plain = b.eq_lit(funct7, 0)
+    let arithmetic = b.eq_lit(funct7, 0b010_0000)
+    let left = b.eq_lit(funct3, 1)
+    let right = b.eq_lit(funct3, 5)
+    let not_shift = b.not(any_of(mut b, [left, right]))
+    any_of(mut b, [not_shift, plain, b.and(right, arithmetic)])
+}
+
+/// SUB and SRA set bit 30. Every other funct7, including the multiply group, is refused.
+priv fn alu_reg_is_legal(mut b: nomi.Builder, funct3: nomi.Wire, funct7: nomi.Wire) -> nomi.Wire {
+    let has_alternate = any_of(mut b, [b.eq_lit(funct3, 0), b.eq_lit(funct3, 5)])
+    let alternate = b.and(has_alternate, b.eq_lit(funct7, 0b010_0000))
+    b.or(b.eq_lit(funct7, 0), alternate)
+}

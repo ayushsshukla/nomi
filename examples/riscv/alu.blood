@@ -1,0 +1,42 @@
+/// Arithmetic, comparisons and branch conditions.
+namespace nomi.riscv
+
+/// The three comparisons that SLT, SLTU and the branches share.
+@derive(Copy)
+pub struct Compared {
+    pub equal: nomi.Wire
+    pub less_signed: nomi.Wire
+    pub less_unsigned: nomi.Wire
+}
+
+pub fn compare(mut b: nomi.Builder, x: nomi.Wire, y: nomi.Wire) -> Compared {
+    Compared {
+        equal: b.name(b.eq(x, y), "equal")
+        less_signed: b.name(b.lts(x, y), "less_signed")
+        less_unsigned: b.name(b.ltu(x, y), "less_unsigned")
+    }
+}
+
+/// The result for `funct3`. `subtract` turns ADD into SUB, and `arithmetic` turns SRL into SRA.
+pub fn alu(mut b: nomi.Builder, x: nomi.Wire, y: nomi.Wire, funct3: nomi.Wire, compared: Compared, subtract: nomi.Wire, arithmetic: nomi.Wire) -> nomi.Wire {
+    let amount = b.slice(y, 4, 0)
+    let results = [
+        b.mux(subtract, b.sub(x, y), b.add(x, y))
+        b.shl(x, amount)
+        b.zext(compared.less_signed, 32)
+        b.zext(compared.less_unsigned, 32)
+        b.xor(x, y)
+        b.mux(arithmetic, b.shrs(x, amount), b.shru(x, amount))
+        b.or(x, y)
+        b.and(x, y)
+    ]
+    b.name(choose(mut b, funct3, results), "alu_result")
+}
+
+/// Whether a branch with this `funct3` is taken: BEQ, BNE, BLT, BGE, BLTU, BGEU.
+pub fn branch_taken(mut b: nomi.Builder, funct3: nomi.Wire, compared: Compared) -> nomi.Wire {
+    let less = b.mux(b.bit(funct3, 1), compared.less_unsigned, compared.less_signed)
+    let holds = b.mux(b.bit(funct3, 2), less, compared.equal)
+    // Bit 0 asks for the opposite condition.
+    b.name(b.xor(holds, b.bit(funct3, 0)), "branch_holds")
+}

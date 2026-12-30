@@ -1,0 +1,165 @@
+/// An RV32I processor with the memory interface of PicoRV32.
+///
+/// Each instruction takes the steps fetch, decode, execute, memory (loads and stores only) and
+/// writeback. It is simple before it is fast: 5 cycles, or 6 with a memory access, plus waiting.
+///
+/// The bus works like PicoRV32's native one. A request starts when `mem_valid` rises and stays
+/// unchanged until `mem_ready`, and `mem_valid` is 0 for at least one cycle between requests.
+/// `mem_wstrb` is 0 for reads. ECALL, EBREAK, unknown instructions, and misaligned loads, stores
+/// and jumps stop the core for good and raise `trap`.
+namespace nomi.riscv
+
+/// One bit for each step, so exactly one is 1 at a time.
+const FETCH: u64 = 0b00_0001
+const DECODE: u64 = 0b00_0010
+const EXECUTE: u64 = 0b00_0100
+const MEMORY: u64 = 0b00_1000
+const WRITEBACK: u64 = 0b01_0000
+const TRAP: u64 = 0b10_0000
+
+/// The current step as one signal each.
+@derive(Copy)
+pub struct Steps {
+    pub state: nomi.Wire
+    pub fetch: nomi.Wire
+    pub decode: nomi.Wire
+    pub execute: nomi.Wire
+    pub memory: nomi.Wire
+    pub writeback: nomi.Wire
+    pub trap: nomi.Wire
+}
+
+/// The memory request the core is making.
+@derive(Copy)
+pub struct Bus {
+    pub valid: nomi.Wire
+    pub ready: nomi.Wire
+    pub instr: nomi.Wire
+    pub addr: nomi.Wire
+    pub wdata: nomi.Wire
+    pub wstrb: nomi.Wire
+}
+
+/// The register file's write port.
+@derive(Copy)
+pub struct RegisterWrite {
+    pub en: nomi.Wire
+    pub rd: nomi.Wire
+}
+
+/// The complete core, starting at address 0.
+pub fn build() -> nomi.Netlist {
+    let b = nomi.Builder.new("nomi_rv32i")
+    let ready = b.input("mem_ready", 1)
+    let rdata = b.input("mem_rdata", 32)
+
+    // Reset enters writeback with nothing to write and `next_pc` at 0. The bus is quiet until then.
+    let state = b.reg("state", 6, WRITEBACK)
+    let step = steps(mut b, state)
+    let pc = b.reg("pc", 32)
+    let next_pc = b.reg("next_pc", 32)
+    let instr = b.reg("instr", 32)
+    let rs1_value = b.reg("rs1_value", 32)
+    let rs2_value = b.reg("rs2_value", 32)
+    let address = b.reg("address", 32)
+    let result = b.reg("result", 32)
+
+    // Fetch.
+    b.drive_when(instr, b.and(step.fetch, ready), rdata)
+    b.drive_when(pc, step.writeback, next_pc)
+
+    // Decode and read the registers.
+    let d = decode(mut b, instr)
+    let registers = b.mem("registers", 32, 32)
+    b.drive_when(rs1_value, step.decode, read_register(mut b, registers, d.rs1))
+    b.drive_when(rs2_value, step.decode, read_register(mut b, registers, d.rs2))
+
+    // Execute. One adder serves AUIPC, jump and branch targets, and memory addresses.
+    let second = b.name(b.mux(d.alu_reg, rs2_value, d.imm), "alu_second")
+    let compared = compare(mut b, rs1_value, b.mux(d.branch, rs2_value, second))
+    let subtract = b.and(d.alu_reg, d.alternate)
+    let computed = alu(mut b, rs1_value, second, d.funct3, compared, subtract, d.alternate)
+    let from_pc = any_of(mut b, [d.auipc, d.jal, d.branch])
+    let sum = b.name(b.add(b.mux(from_pc, pc, rs1_value), d.imm), "address_sum")
+    let after = b.name(b.add(pc, b.lit(4, 32)), "pc_plus_4")
+    let jumps = b.or(d.jal, d.jalr)
+    let branches = b.and(d.branch, branch_taken(mut b, d.funct3, compared))
+    let redirects = b.name(b.or(jumps, branches), "redirects")
+    let target = b.concat(b.slice(sum, 31, 1), b.lit(0, 1))
+    b.drive_when(next_pc, step.execute, b.mux(redirects, target, after))
+    b.drive_when(address, step.execute, sum)
+    let execute_result = b.mux(jumps, after, b.mux(d.lui, d.imm, b.mux(d.auipc, sum, computed)))
+
+    // Memory. A load replaces the result of execute.
+    let loaded = load_result(mut b, d.funct3, address, rdata)
+    let load_done = b.and(b.and(step.memory, d.load), ready)
+    b.drive_when(result, b.or(step.execute, load_done), b.mux(step.execute, execute_result, loaded))
+
+    // Writeback. Register 0 always reads as 0, so it is never written.
+    let writes = b.and(b.and(step.writeback, d.writes_rd), b.any(d.rd))
+    let write = RegisterWrite { en: b.name(writes, "register_write"), rd: d.rd }
+    b.write(registers, write.en, write.rd, result)
+
+    // Traps, and the order of the steps.
+    let accesses = b.or(d.load, d.store)
+    let bad_access = b.name(b.and(accesses, is_misaligned(mut b, d.funct3, sum)), "misaligned_access")
+    let bad_jump = b.name(b.and(redirects, b.bit(target, 1)), "misaligned_jump")
+    let refused = b.or(bad_access, bad_jump)
+    b.drive(state, next_state(mut b, step, ready, d.legal, refused, accesses))
+
+    let storing = b.name(b.and(step.memory, d.store), "storing")
+    let word_address = b.slice(b.mux(step.fetch, pc, address), 31, 2)
+    let bus = Bus {
+        valid: b.name(b.or(step.fetch, step.memory), "bus_valid")
+        ready
+        instr: step.fetch
+        addr: b.name(b.concat(word_address, b.lit(0, 2)), "bus_addr")
+        wdata: b.name(store_data(mut b, d.funct3, rs2_value), "bus_wdata")
+        wstrb: b.name(b.mux(storing, store_strobes(mut b, d.funct3, address), b.lit(0, 4)), "bus_wstrb")
+    }
+    b.output("mem_valid", bus.valid)
+    b.output_when("mem_instr", bus.instr, bus.valid)
+    b.output_when("mem_addr", bus.addr, bus.valid)
+    b.output_when("mem_wdata", bus.wdata, storing)
+    b.output("mem_wstrb", bus.wstrb)
+    b.output("trap", step.trap)
+
+    bus_properties(mut b, bus)
+    core_properties(mut b, step, pc, write)
+    b.cover("a_store_completes", b.and(storing, ready))
+    b.cover("a_load_completes", load_done)
+    b.cover("a_jump_or_branch_is_taken", b.and(step.execute, redirects))
+    b.finish()
+}
+
+priv fn steps(mut b: nomi.Builder, state: nomi.Wire) -> Steps {
+    Steps {
+        state
+        fetch: bits(mut b, "in_fetch", state, 0, 0)
+        decode: bits(mut b, "in_decode", state, 1, 1)
+        execute: bits(mut b, "in_execute", state, 2, 2)
+        memory: bits(mut b, "in_memory", state, 3, 3)
+        writeback: bits(mut b, "in_writeback", state, 4, 4)
+        trap: bits(mut b, "in_trap", state, 5, 5)
+    }
+}
+
+/// The step after this one. A value of `state` that should not exist leads to a trap.
+priv fn next_state(mut b: nomi.Builder, step: Steps, ready: nomi.Wire, legal: nomi.Wire, refused: nomi.Wire, accesses: nomi.Wire) -> nomi.Wire {
+    let fetch = b.lit(FETCH, 6)
+    let trap = b.lit(TRAP, 6)
+    let memory = b.lit(MEMORY, 6)
+    let writeback = b.lit(WRITEBACK, 6)
+    let after_fetch = b.mux(ready, b.lit(DECODE, 6), fetch)
+    let after_decode = b.mux(legal, b.lit(EXECUTE, 6), trap)
+    let after_execute = b.mux(refused, trap, b.mux(accesses, memory, writeback))
+    let after_memory = b.mux(ready, writeback, memory)
+    let late = b.mux(step.memory, after_memory, b.mux(step.writeback, fetch, trap))
+    let early = b.mux(step.decode, after_decode, b.mux(step.execute, after_execute, late))
+    b.name(b.mux(step.fetch, after_fetch, early), "next_state")
+}
+
+/// Register 0 is 0 whatever the memory holds.
+priv fn read_register(mut b: nomi.Builder, registers: nomi.MemId, index: nomi.Wire) -> nomi.Wire {
+    b.mux(b.any(index), b.read(registers, index), b.lit(0, 32))
+}

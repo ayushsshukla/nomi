@@ -1,0 +1,42 @@
+/// Moves bytes and halfwords between registers and the lanes of a 32-bit bus.
+/// The low two bits of `funct3` give the size: 0 for a byte, 1 for a halfword, 2 for a word.
+namespace nomi.riscv
+
+/// 1 when `address` is not a multiple of the access size.
+pub fn is_misaligned(mut b: nomi.Builder, funct3: nomi.Wire, address: nomi.Wire) -> nomi.Wire {
+    let size = b.slice(funct3, 1, 0)
+    let half = b.and(b.eq_lit(size, 1), b.bit(address, 0))
+    let word = b.and(b.eq_lit(size, 2), b.any(b.slice(address, 1, 0)))
+    b.or(half, word)
+}
+
+/// One bit for each byte of the word that a store changes.
+pub fn store_strobes(mut b: nomi.Builder, funct3: nomi.Wire, address: nomi.Wire) -> nomi.Wire {
+    let byte = b.shl(b.lit(0b0001, 4), b.slice(address, 1, 0))
+    let half = b.mux(b.bit(address, 1), b.lit(0b1100, 4), b.lit(0b0011, 4))
+    by_size(mut b, funct3, byte, half, b.lit(0b1111, 4))
+}
+
+/// The stored value, repeated in every lane so that the strobes alone pick the place.
+pub fn store_data(mut b: nomi.Builder, funct3: nomi.Wire, value: nomi.Wire) -> nomi.Wire {
+    let byte = b.slice(value, 7, 0)
+    let two = b.concat(byte, byte)
+    let half = b.slice(value, 15, 0)
+    by_size(mut b, funct3, b.concat(two, two), b.concat(half, half), value)
+}
+
+/// The loaded value, moved down from its lane and widened. Bit 2 of `funct3` means unsigned.
+pub fn load_result(mut b: nomi.Builder, funct3: nomi.Wire, address: nomi.Wire, word: nomi.Wire) -> nomi.Wire {
+    let unsigned = b.bit(funct3, 2)
+    let amount = b.concat(b.slice(address, 1, 0), b.lit(0, 3))
+    let lane = b.shru(word, amount)
+    let byte = b.slice(lane, 7, 0)
+    let half = b.slice(lane, 15, 0)
+    by_size(
+        mut b,
+        funct3,
+        b.mux(unsigned, b.zext(byte, 32), b.sext(byte, 32)),
+        b.mux(unsigned, b.zext(half, 32), b.sext(half, 32)),
+        word,
+    )
+}

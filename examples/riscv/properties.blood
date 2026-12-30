@@ -1,0 +1,46 @@
+/// What must always hold in the core, stated in the circuit so that every engine can check it.
+namespace nomi.riscv
+
+/// The rules of the bus, seen from the memory's side.
+pub fn bus_properties(mut b: nomi.Builder, bus: Bus) {
+    let waiting = b.reg("was_waiting", 1)
+    let finished = b.reg("was_finished", 1)
+    b.drive(waiting, b.and(bus.valid, b.not(bus.ready)))
+    b.drive(finished, b.and(bus.valid, bus.ready))
+
+    b.check("request_held_until_ready", b.or(b.not(waiting), bus.valid))
+    b.check("request_kind_stable", unchanged(mut b, "last_instr", waiting, bus.instr))
+    b.check("request_address_stable", unchanged(mut b, "last_addr", waiting, bus.addr))
+    b.check("request_data_stable", unchanged(mut b, "last_wdata", waiting, bus.wdata))
+    b.check("request_strobes_stable", unchanged(mut b, "last_wstrb", waiting, bus.wstrb))
+    b.check("idle_after_each_request", b.not(b.and(finished, bus.valid)))
+
+    let aligned = b.eq_lit(b.slice(bus.addr, 1, 0), 0)
+    b.check("address_word_aligned", b.or(b.not(bus.valid), aligned))
+    let writing = b.any(bus.wstrb)
+    b.check("fetch_never_writes", b.not(b.and(bus.instr, writing)))
+    b.check("write_only_while_valid", b.or(b.not(writing), bus.valid))
+}
+
+/// The rules of the core itself.
+pub fn core_properties(mut b: nomi.Builder, step: Steps, pc: nomi.Wire, write: RegisterWrite) {
+    // Clearing the lowest 1 of a one-hot value leaves nothing.
+    let below = b.sub(step.state, b.lit(1, step.state.width))
+    let one_at_most = b.eq_lit(b.and(step.state, below), 0)
+    b.check("state_one_hot", b.and(b.any(step.state), one_at_most))
+
+    let trapped = b.reg("was_trapped", 1)
+    b.drive(trapped, step.trap)
+    b.check("trap_sticky", b.or(b.not(trapped), step.trap))
+    b.check("trap_silences_the_bus", b.not(b.and(step.trap, b.or(step.fetch, step.memory))))
+    b.check("register_0_never_written", b.not(b.and(write.en, b.eq_lit(write.rd, 0))))
+    b.check("pc_word_aligned", b.eq_lit(b.slice(pc, 1, 0), 0))
+    b.cover("trap_reached", step.trap)
+}
+
+/// 1 unless `signal` changed since the last cycle while `held` is 1. `name` is the copy's name.
+priv fn unchanged(mut b: nomi.Builder, name: str, held: nomi.Wire, signal: nomi.Wire) -> nomi.Wire {
+    let last = b.reg(name, signal.width)
+    b.drive(last, signal)
+    b.or(b.not(held), b.eq(signal, last))
+}
