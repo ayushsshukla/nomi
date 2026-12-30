@@ -1,0 +1,24 @@
+/// The JSON form laid out for people and for version control.
+namespace nomi.json
+
+/// Writes a netlist with one signal, memory, output or property on each line.
+pub fn encode_lines(net: nomi.Netlist) -> str {
+    let d = from_netlist(net)
+    let out = "{\n  \"format\": ${d.format},\n  \"name\": ${std.json.encode(d.name)}"
+    push_list(mut out, "signals", [std.json.encode(x) for x in d.signals])
+    push_list(mut out, "memories", [std.json.encode(x) for x in d.memories])
+    push_list(mut out, "outputs", [std.json.encode(x) for x in d.outputs])
+    push_list(mut out, "properties", [std.json.encode(x) for x in d.properties])
+    out.push("\n}\n")
+    out
+}
+
+priv fn push_list(mut out: str, name: str, items: Vec<str>) {
+    if items.is_empty() && name != "signals" { return }
+    out.push(",\n  \"$name\": [")
+    for i in 0..items.len() {
+        out.push(if i == 0 { "\n    " } else { ",\n    " })
+        out.push(items[i])
+    }
+    out.push("\n  ]")
+}

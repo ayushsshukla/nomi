@@ -62,6 +62,15 @@ priv fn random_net(mut r: u64) -> nomi.Netlist {
     net
 }
 
+test "the layout for people reads back to the same circuit" {
+    let net = decode(COUNTER)?
+    let text = encode_lines(net)
+    assert text.lines().len() == 13 && encode(decode(text)?) == COUNTER
+    let r: u64 = 5
+    let wild = random_net(mut r)
+    assert encode(decode(encode_lines(wild))?) == encode(wild)
+}
+
 test "any netlist survives writing and reading" (seed: u64) {
     let r = seed + 1
     for _ in 0..40 {
