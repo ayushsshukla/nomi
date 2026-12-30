@@ -1,4 +1,4 @@
-/// Speed checks for the engines. Run them with `blood bench -k bench_prove`.
+/// Speed checks for the engines. Run them with `blood bench -k nomi.check`.
 namespace nomi.check.bench
 
 /// `count` registers of `width` bits that each add their own input bit, so every combination of
@@ -17,6 +17,7 @@ priv fn grid(count: u64, width: nomi.Width) -> nomi.Netlist {
     let zero = b.lit(0, width)
     let ok = b.geu(sum, zero)
     b.check("true", ok)
+    b.output("sum", sum)
     b.finish()
 }
 
@@ -27,4 +28,22 @@ pub fn bench_prove_65536_states(mut b: std.perf.Bencher) -> u64 {
     let steps: u64 = 0
     while b.step() { steps += nomi.check.prove(c).steps }
     steps
+}
+
+/// 100 random runs of 100 cycles on the same design, which is 10000 steps.
+pub fn bench_fuzz_10000_cycles(mut b: std.perf.Bencher) -> u64 {
+    let r = try nomi.elaborate(grid(4, 4))
+    let .Ok(c) = move r else { return 0 }
+    let steps: u64 = 0
+    while b.step() { steps += nomi.check.fuzz(c, runs: 100).steps }
+    steps
+}
+
+/// Every change to a design with 256 states. Its check never fails, so each one is also compared.
+pub fn bench_mutate_256_states(mut b: std.perf.Bencher) -> u64 {
+    let r = try nomi.elaborate(grid(2, 4))
+    let .Ok(c) = move r else { return 0 }
+    let count: u64 = 0
+    while b.step() { count += nomi.check.mutate(c).mutants.len() }
+    count
 }

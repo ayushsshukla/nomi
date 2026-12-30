@@ -27,6 +27,8 @@ pub struct Options {
     pub shrinks: u64 = 2000
     /// A `bt1_` token from an earlier `Report`. When set, `fuzz` only repeats that run.
     pub replay: str = ""
+    /// `mutate` tries at most this many changes.
+    pub mutants: u64 = 500
 }
 
 /// Why `prove` did not cover every reachable state.

@@ -158,3 +158,39 @@ test "states in wide registers and memories are kept apart" {
     // Everything repeats after 192 steps, except that only the reset state still holds the 5.
     assert r.verdict == .Proved { states: 193, depth: 192 }
 }
+
+/// Counts the reachable states with a plain set and no packing.
+priv fn count_states(c: nomi.Circuit, rows: Vec<Vec<u64>>) -> u64 {
+    let seen: Set<nomi.State> = Set.new()
+    let queue: Vec<nomi.State> = [nomi.State.reset(c)]
+    let _ = seen.insert(nomi.State.reset(c))
+    let frame = nomi.Frame.new(c)
+    let at: u64 = 0
+    while at < queue.len() {
+        for row in rows {
+            let next = queue[at].clone()
+            nomi.evaluate(c, next, row, mut frame)
+            if !nomi.assumptions_hold(c, frame) { continue }
+            next.advance(c, frame)
+            if seen.insert(next.clone()) { queue.push(move next) }
+        }
+        at += 1
+    }
+    seen.len()
+}
+
+test "the packed search finds as many states as a plain one" {
+    let ring = ring_fifo(false)
+    let on = ring.outputs[1].node
+    ring.properties.push(nomi.Property { name: "valid", kind: .Cover, cond: on })
+    let bits: Vec<Vec<u64>> = []
+    for i in 0..8 { bits.push([i >> 2, (i >> 1) & 1, i & 1]) }
+    for net in [move ring, shift_fifo(true)] {
+        let c = nomi.elaborate(net.clone())?
+        let .Proved { states, .. } = prove(c).verdict else { fail std.NotFound {} }
+        assert states == count_states(c, bits)
+    }
+    let few = nomi.elaborate(limited(2))?
+    assert prove(few).verdict is .Proved { states: 2, .. }
+    assert count_states(few, [[0], [1], [2], [3]]) == 2
+}

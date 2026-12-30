@@ -1,0 +1,89 @@
+namespace nomi.check
+
+priv fn outcome_of(r: MutationReport, kind: FaultKind, text: str) -> Outcome {
+    for m in r.mutants {
+        if m.kind == kind && m.text.contains(text) { return m.outcome.clone() }
+    }
+    .Undecided
+}
+
+test "a weak check catches some changes and misses others" {
+    let c = nomi.elaborate(counter(3, 5, 5))?
+    let r = mutate(c)
+    assert r.baseline.is_proved()
+    // The constant inside the check is not a site.
+    assert r.sites == 9
+    assert (r.caught, r.missed, r.same, r.undecided) == (5, 4, 0, 0)
+    assert outcome_of(r, .SwapOperator, "Add became Sub") == .Caught { by: "in_range" }
+    assert outcome_of(r, .ConstantOffByOne, "constant 5 became 6") == .Caught { by: "in_range" }
+    // The checks still hold on a counter that never moves, but its cover is out of reach.
+    assert outcome_of(r, .EnableStuckAt0, "register q never loads") == .Caught { by: "at_top" }
+    // Nothing says that the counter must hold while `en` is 0.
+    assert outcome_of(r, .EnableStuckAt1, "register q") == .Missed { output: "count", inputs: [[0], [0]] }
+    assert outcome_of(r, .ResetFlipped, "register q") == .Missed { output: "count", inputs: [[0]] }
+    assert r.text().starts_with("Tried 9 of 9 changes: 5 caught, 4 missed, 0 without effect, 0 undecided.")
+    assert r.text().contains("Missed: register q loads in every cycle. Output count is wrong in cycle 1.")
+}
+
+test "missed changes come with inputs that show the difference" {
+    let c = nomi.elaborate(counter(3, 5, 5))?
+    for s in sites_of(c) {
+        let bad = nomi.elaborate(broken_copy(c.netlist(), s))?
+        let .Missed { inputs, .. } = judge(c, s, prove(c), Options {}) else { continue }
+        let q = c.netlist().outputs[0].node.index.to_u64()
+        let last = inputs.len() - 1
+        assert replay(c, inputs).cycles[last][q] != replay(bad, inputs).cycles[last][q]
+    }
+}
+
+test "a change without effect is not held against the checks" {
+    let b = nomi.Builder.new("spare")
+    let x = b.input("x", 1)
+    let twice = b.and(x, x)
+    let sum = b.name(twice, "sum")
+    b.output("y", sum)
+    let ok = b.eq(sum, x)
+    b.check("copies", ok)
+    let r = mutate(nomi.elaborate(b.finish())?)
+    assert r.mutants.len() == 1
+    assert r.mutants[0].text == "And became Or at sum"
+    assert r.mutants[0].outcome == .Same
+    assert r.same == 1
+}
+
+test "logic built only for properties is left alone" {
+    let c = nomi.elaborate(shift_fifo(true))?
+    let model = c.netlist().find("model_count") ?? nomi.NodeId { index: 0 }
+    for s in sites_of(c) { assert s.node != model.index }
+    let r = mutate(c, mutants: 6)
+    assert r.mutants.len() == 6 && r.sites > 6
+    assert r.caught + r.missed + r.same + r.undecided == 6
+}
+
+test "a memory that is never written is noticed" {
+    let c = nomi.elaborate(ring_fifo(false))?
+    let s = Site { kind: .WriteStuckAt0, node: 0, mem: true }
+    let all = sites_of(c)
+    assert all.find_index({ x => x.mem && x.kind == .WriteStuckAt0 }).is_some()
+    let r = judge(c, s, start_report(c, .Prove), Options {})
+    assert r == .Missed { output: "dout", inputs: [[0, 1, 1], [0, 0, 0]] }
+}
+
+test "a design that fails its own checks is not changed" {
+    let r = mutate(nomi.elaborate(counter(3, 6, 3))?)
+    assert r.baseline.verdict is .Violated { .. }
+    assert r.mutants.is_empty()
+    assert r.text().starts_with("Nothing was changed")
+}
+
+test "a change that cannot be settled is undecided" {
+    let b = nomi.Builder.new("wide_and")
+    let x = b.input("x", 40)
+    let same = b.and(x, x)
+    b.output("y", same)
+    let ok = b.eq(same, x)
+    b.check("copies", ok)
+    let r = mutate(nomi.elaborate(b.finish())?, Options { runs: 10, cycles: 10 })
+    assert r.baseline.verdict is .Sampled { .. }
+    assert r.mutants[0].outcome == .Undecided
+}

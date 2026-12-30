@@ -1,0 +1,262 @@
+/// Measures how good the checks are, by breaking the design in small ways and seeing who notices.
+namespace nomi.check
+
+/// One way to break one place.
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    SwapMuxArms
+    /// The register takes its next value on every clock edge.
+    EnableStuckAt1
+    /// The register never takes its next value.
+    EnableStuckAt0
+    /// `Add` and `Sub`, `And` and `Or`, `Eq` and `Ne`, or less-than and its opposite trade places.
+    SwapOperator
+    /// The memory is never written.
+    WriteStuckAt0
+    /// The lowest bit of the reset value is flipped.
+    ResetFlipped
+    /// The constant is one more, or 0 when that does not fit.
+    ConstantOffByOne
+}
+
+/// What became of one broken design.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// `by` is the check that failed, or the cover that can no longer be reached.
+    Caught { by: str }
+    /// All checks passed, although output `output` is wrong after `inputs`, which has one row per
+    /// cycle in `Circuit.inputs` order. A check is missing.
+    Missed { output: str, inputs: Vec<Vec<u64>> }
+    /// Proved to behave exactly like the original, so there is nothing to notice.
+    Same
+    /// All checks passed, and it could not be settled whether the change matters.
+    Undecided
+}
+
+pub struct Mutant {
+    /// The change in words, with the signal it is at.
+    pub text: str
+    pub kind: FaultKind
+    /// The register, memory or signal that was changed.
+    pub at: str
+    pub outcome: Outcome
+}
+
+pub struct MutationReport {
+    /// The unchanged design. When it is violated or unknown, nothing was changed and `mutants` is empty.
+    pub baseline: Report
+    /// How many changes were possible. Fewer were tried when this is over the limit.
+    pub sites: u64
+    pub mutants: Vec<Mutant>
+    pub caught: u64
+    pub missed: u64
+    pub same: u64
+    pub undecided: u64
+}
+
+/// The counts in one sentence, then one line for each change that was missed or not settled.
+pub fn MutationReport.text(r: MutationReport) -> str {
+    if r.baseline.verdict is .Violated { .. } | .Unknown(_) { return "Nothing was changed, because the design itself does not pass. ${r.baseline.text()}" }
+    let out = "Tried ${r.mutants.len()} of ${r.sites} changes: ${r.caught} caught, ${r.missed} missed, ${r.same} without effect, ${r.undecided} undecided."
+    for m in r.mutants {
+        if m.outcome is .Missed { output, inputs } { out.push("\nMissed: ${m.text}. Output $output is wrong in cycle ${inputs.len() - 1}.") }
+        if m.outcome is .Undecided { out.push("\nUndecided: ${m.text}.") }
+    }
+    out
+}
+
+/// A change that can be made: where it is and what it does.
+@derive(Copy)
+priv struct Site { kind: FaultKind, node: u32, mem: bool }
+
+/// Breaks `c` in one place at a time and runs its own checks on each broken design.
+///
+/// A design that still passes is compared with the original, to tell a missing check from a
+/// change without effect. Only logic that can affect an output is changed, so properties and
+/// anything built just for them are left alone. When there are more possible
+/// changes than `Options.mutants`, that many are tried, spread evenly over the design.
+pub fn mutate(c: nomi.Circuit, opts: Options = Options {}) -> MutationReport {
+    let sites = sites_of(c)
+    let r = MutationReport { baseline: run(c, opts), sites: sites.len(), mutants: [], caught: 0, missed: 0, same: 0, undecided: 0 }
+    if r.baseline.verdict is .Violated { .. } | .Unknown(_) { return r }
+    let count = if sites.len() < opts.mutants { sites.len() } else { opts.mutants }
+    for i in 0..count {
+        let s = sites[i * sites.len() / count]
+        let outcome = judge(c, s, r.baseline, opts)
+        match outcome {
+            .Caught { .. } => r.caught += 1
+            .Missed { .. } => r.missed += 1
+            .Same => r.same += 1
+            .Undecided => r.undecided += 1
+        }
+        r.mutants.push(Mutant { text: describe(c, s), kind: s.kind, at: place_name(c, s), outcome: move outcome })
+    }
+    r
+}
+
+priv fn judge(c: nomi.Circuit, s: Site, baseline: Report, opts: Options) -> Outcome {
+    let built = try nomi.elaborate(broken_copy(c.netlist(), s))
+    let .Ok(bad) = move built else { return .Undecided }
+    let r = run(bad, opts)
+    if r.verdict is .Violated { property, .. } { return .Caught { by: property.clone() } }
+    for i in 0..r.covers.len() {
+        if r.covers[i].status is .Unreachable && baseline.covers[i].status is .Reached { .. } {
+            return .Caught { by: r.covers[i].name.clone() }
+        }
+    }
+    // The ports are the same, so this only fails when a signal is already called `ref.` something.
+    let compared = try { equiv(c, bad, opts)? } catch {
+        PortsDiffer { .. } => return .Undecided
+        nomi.Faults { .. } => return .Undecided
+    }
+    match compared.verdict {
+        .Proved { .. } => .Same
+        .Violated { property, inputs, .. } => .Missed { output: property.clone(), inputs: inputs.clone() }
+        _ => .Undecided
+    }
+}
+
+/// Every possible change to logic that can affect an output, now or in a later cycle.
+priv fn sites_of(c: nomi.Circuit) -> Vec<Site> {
+    let net = c.netlist()
+    let live = live_nodes(c)
+    let live_mems: Vec<bool> = Vec.filled(net.mems.len(), false)
+    let sites: Vec<Site> = []
+    for i in 0..net.nodes.len() {
+        if !live[i] { continue }
+        let node = i.to_u32()
+        match net.nodes[i].op {
+            .Mux { yes, no, .. } if yes != no => sites.push(Site { kind: .SwapMuxArms, node, mem: false })
+            .Reg { next, en, .. } => {
+                if next.is_some() && en.is_some() {
+                    sites.push(Site { kind: .EnableStuckAt1, node, mem: false })
+                    sites.push(Site { kind: .EnableStuckAt0, node, mem: false })
+                }
+                sites.push(Site { kind: .ResetFlipped, node, mem: false })
+            }
+            .Binary { op, .. } if swapped(op).is_some() => sites.push(Site { kind: .SwapOperator, node, mem: false })
+            .Const { .. } => sites.push(Site { kind: .ConstantOffByOne, node, mem: false })
+            .Read { mem, .. } => live_mems[mem.index.to_u64()] = true
+            _ => {}
+        }
+    }
+    for m in 0..net.mems.len() {
+        if live_mems[m] && net.mems[m].write.is_some() { sites.push(Site { kind: .WriteStuckAt0, node: m.to_u32(), mem: true }) }
+    }
+    sites
+}
+
+/// Which nodes can affect an output or its `valid_when`.
+priv fn live_nodes(c: nomi.Circuit) -> Vec<bool> {
+    let live: Vec<bool> = Vec.filled(c.netlist().nodes.len(), false)
+    let roots: Vec<nomi.NodeId> = []
+    for o in c.netlist().outputs {
+        roots.push(o.node)
+        if o.valid_when is .Some(v) { roots.push(v) }
+    }
+    for id in roots {
+        // What a marked node depends on is marked already.
+        if live[id.index.to_u64()] { continue }
+        for from in nomi.cone(c, id, std.u64.MAX) { live[from.index.to_u64()] = true }
+    }
+    live
+}
+
+/// The operator that takes the place of `op`, if there is one.
+priv fn swapped(op: nomi.BinaryOp) -> Option<nomi.BinaryOp> {
+    match op {
+        .Add => .Some(.Sub)
+        .Sub => .Some(.Add)
+        .And => .Some(.Or)
+        .Or => .Some(.And)
+        .Eq => .Some(.Ne)
+        .Ne => .Some(.Eq)
+        .LtU => .Some(.GeU)
+        .GeU => .Some(.LtU)
+        .LtS => .Some(.GeS)
+        .GeS => .Some(.LtS)
+        .Xor | .Mul | .Shl | .ShrU | .ShrS => .None
+    }
+}
+
+priv fn op_text(op: nomi.BinaryOp) -> str { "$op".replace("BinaryOp.", "") }
+
+/// `net` with one change.
+priv fn broken_copy(net: nomi.Netlist, s: Site) -> nomi.Netlist {
+    let out = net.clone()
+    let i = s.node.to_u64()
+    if s.mem {
+        out.mems[i].write = .None
+        return out
+    }
+    let width = out.nodes[i].width
+    out.nodes[i].op = match out.nodes[i].op {
+        .Mux { sel, yes, no } => .Mux { sel, yes: no, no: yes }
+        .Reg { reset, next, en } => match s.kind {
+            .EnableStuckAt1 => .Reg { reset, next, en: .None }
+            .EnableStuckAt0 => .Reg { reset, next: .None, en: .None }
+            _ => .Reg { reset: reset ^ 1, next, en }
+        }
+        .Binary { op, a, b } => .Binary { op: swapped(op) ?? op, a, b }
+        .Const { value } => .Const { value: if value == nomi.mask(width) { 0 } else { value + 1 } }
+        op => op
+    }
+    out
+}
+
+priv fn place_name(c: nomi.Circuit, s: Site) -> str {
+    let i = s.node.to_u64()
+    if s.mem { c.netlist().mems[i].name.clone() } else { c.netlist().nodes[i].name.clone() }
+}
+
+/// The change in words, such as `Add became Sub at _5, which feeds count`.
+priv fn describe(c: nomi.Circuit, s: Site) -> str {
+    let name = place_name(c, s)
+    let i = s.node.to_u64()
+    let what = match s.kind {
+        .WriteStuckAt0 => return "memory $name is never written"
+        .EnableStuckAt1 => return "register $name loads in every cycle"
+        .EnableStuckAt0 => return "register $name never loads"
+        .ResetFlipped => return "register $name has the lowest bit of its reset value flipped"
+        .SwapMuxArms => "Mux arms swapped"
+        .SwapOperator => match c.netlist().nodes[i].op {
+            .Binary { op, .. } => "${op_text(op)} became ${op_text(swapped(op) ?? op)}"
+            _ => ""
+        }
+        .ConstantOffByOne => match c.netlist().nodes[i].op {
+            .Const { value } => if value == nomi.mask(c.netlist().nodes[i].width) { "constant $value became 0" } else { "constant $value became ${value + 1}" }
+            _ => ""
+        }
+    }
+    if !is_auto(name) { return "$what at $name" }
+    if named_reader(c.netlist(), s.node) is .Some(near) { "$what at $name, which feeds $near" } else { "$what at $name" }
+}
+
+/// The nearest register, memory, output or named signal that depends on node `from`.
+priv fn named_reader(net: nomi.Netlist, from: u32) -> Option<str> {
+    let seen: Vec<bool> = Vec.filled(net.nodes.len(), false)
+    let queue: Vec<u32> = [from]
+    seen[from.to_u64()] = true
+    let at: u64 = 0
+    while at < queue.len() {
+        let id = nomi.NodeId { index: queue[at] }
+        at += 1
+        for o in net.outputs {
+            if o.node == id || o.valid_when == .Some(id) { return .Some(o.name.clone()) }
+        }
+        for m in net.mems {
+            if m.write is .Some(w) && (w.en == id || w.addr == id || w.data == id) { return .Some(m.name.clone()) }
+        }
+        for i in 0..net.nodes.len() {
+            if seen[i] { continue }
+            let reads = false
+            net.nodes[i].op.each_input { x => if x == id { reads = true } }
+            if net.nodes[i].op is .Reg { next, en, .. } && (next == .Some(id) || en == .Some(id)) { reads = true }
+            if !reads { continue }
+            if !is_auto(net.nodes[i].name) { return .Some(net.nodes[i].name.clone()) }
+            seen[i] = true
+            queue.push(i.to_u32())
+        }
+    }
+    .None
+}
