@@ -1,0 +1,6 @@
+/// `nomi`: bits, netlists, elaboration and simulation. No access to the outside world.
+Package {
+    name: "nomi"
+    version: "0.1.0"
+    caps: []
+}

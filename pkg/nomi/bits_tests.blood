@@ -1,0 +1,20 @@
+namespace nomi
+
+test "mask covers exactly the width" {
+    assert mask(1) == 1
+    assert mask(8) == 0xff
+    assert mask(64) == std.u64.MAX
+}
+
+test "addr_width fits every index" {
+    assert addr_width(1).to_u64() == 1
+    assert addr_width(2).to_u64() == 1
+    assert addr_width(5).to_u64() == 3
+    assert addr_width(8).to_u64() == 3
+}
+
+test "sign_extend copies the top bit" {
+    assert sign_extend(0x80, 8) == 0xffff_ffff_ffff_ff80
+    assert sign_extend(0x7f, 8) == 0x7f
+    assert sign_extend(std.u64.MAX, 64) == std.u64.MAX
+}

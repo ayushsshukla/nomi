@@ -1,0 +1,23 @@
+/// Fixed-width values from 1 to 64 bits. Widths never change silently.
+namespace nomi
+
+/// The width of a signal in bits.
+pub type Width = u8 where self >= 1 && self <= 64
+
+/// The bits a value of width `w` may use: `mask(4) == 0xf`.
+pub fn mask(w: Width) -> u64 {
+    std.u64.MAX >> (64 - w.to_u64())
+}
+
+/// The smallest width that can address `depth` entries, and at least 1.
+pub fn addr_width(depth: u64) -> Width {
+    let w: u8 = 1
+    while w < 63 && (1u64 << w.to_u64()) < depth { w += 1 }
+    Width(w)
+}
+
+/// Reads the low `w` bits of `raw` as a signed number, extended to 64 bits.
+pub fn sign_extend(raw: u64, w: Width) -> u64 {
+    let gap: u64 = 64 - w.to_u64()
+    ((raw << gap).to_i64() >> gap.to_i64()).to_u64()
+}
