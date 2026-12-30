@@ -104,7 +104,7 @@ priv fn hold(move doc: nomi.json.Doc, limits: Limits) -> Held fails { Refused } 
         words += m.depth.value
     }
     let net = nomi.json.to_netlist(doc) catch {
-        nomi.json.Mistakes { list } => fail refuse_all([from_mistake(m) for m in list], limits.problems, .None),
+        nomi.json.Mistakes { list } => fail refused(list, limits.problems),
     }
     let spec = spec_of(doc, net)
     let hash = spec_hash(spec)
@@ -166,16 +166,21 @@ priv fn check_lock(id: str, old: Spec, new: Spec, rev: str) fails { Refused } {
 /// Loading over a valid circuit counts as an edit: its specification has to stay the same.
 pub fn Session.load(mut s: Session, r: LoadRequest) -> Status fails { Refused } {
     let doc = nomi.json.parse(r.circuit.value.encode()) catch {
-        nomi.json.Mistakes { list } => fail refuse_all([from_mistake(m) for m in list], s.limits.problems, .None),
+        nomi.json.Mistakes { list } => fail refused(list, s.limits.problems),
     }
+    s.load_doc(r.id, move doc)?
+}
+
+/// `load` for a document that was already read.
+pub fn Session.load_doc(mut s: Session, id: str, move doc: nomi.json.Doc) -> Status fails { Refused } {
     let h = hold(move doc, s.limits)?
-    if s.held.get_view_str(r.id) is .Some(old) {
-        if old.circuit is .Some(_) { check_lock(r.id, old.spec, h.spec, old.rev)? }
+    if s.held.get_view_str(id) is .Some(old) {
+        if old.circuit is .Some(_) { check_lock(id, old.spec, h.spec, old.rev)? }
     } else if s.held.len() >= s.limits.circuits {
-        fail refuse(.OverLimit, r.id, "This session already holds ${s.limits.circuits} circuits.")
+        fail refuse(.OverLimit, id, "This session already holds ${s.limits.circuits} circuits.")
     }
-    let out = status_of(r.id, h, s.limits.problems)
-    s.held.insert(r.id.clone(), move h)
+    let out = status_of(id, h, s.limits.problems)
+    s.held.insert(id.clone(), move h)
     out
 }
 

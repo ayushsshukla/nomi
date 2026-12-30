@@ -47,6 +47,8 @@ pub struct SimReply {
     pub id: str
     pub rev: str
     pub stop: StopReason
+    /// How many checks were watched. With 0, a run that ends with `done` has tested nothing.
+    pub checks: u64
     @std.Json(omit_empty: true)
     pub property: Option<str> = .None
     /// The last cycle that was run. The first one is 0.
@@ -80,7 +82,10 @@ pub fn Session.sim(s: Session, r: SimRequest) -> SimReply fails { Refused } {
     if total == 0 { fail refuse(.NothingToDo, r.id, "The steps add up to 0 cycles.") }
     let most = std.num.min(s.limits.cycles, std.num.max(s.limits.work / std.num.max(net.nodes.len(), 1), 1))
 
-    let out = SimReply { id: r.id.clone(), rev: h.rev.clone(), stop: .Done, at_cycle: 0, changes: [], end: Values { list: [] } }
+    let out = SimReply { id: r.id.clone(), rev: h.rev.clone(), stop: .Done, checks: 0, at_cycle: 0, changes: [], end: Values { list: [] } }
+    for p in net.properties {
+        if p.kind is .Check { out.checks += 1 }
+    }
     let state = nomi.State.reset(c)
     let frame = nomi.Frame.new(c)
     let inputs: Vec<u64> = Vec.filled(c.inputs().len(), 0)

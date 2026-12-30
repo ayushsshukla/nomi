@@ -105,6 +105,14 @@ priv fn refuse_all(move problems: Vec<Problem>, most: u64, rev: Option<str>) -> 
     Refused { problems: move problems, more, rev: rev.clone() }
 }
 
+/// The refusal for mistakes in the JSON, with at most `most` of them listed.
+pub fn refused(list: Vec<nomi.json.Mistake>, most: u64 = 20) -> Refused {
+    refuse_all([from_mistake(m) for m in list], most, .None)
+}
+
+/// The refusal for a request that is not of the right form.
+pub fn bad_request(at: str, message: str) -> Refused { refuse(.BadRequest, at, message) }
+
 /// Cuts a list to `most` items and says how many were dropped.
 priv fn trim<T>(mut list: Vec<T>, most: u64) -> Option<u64> {
     if list.len() <= most { return .None }
@@ -133,20 +141,22 @@ priv fn from_mistake(m: nomi.json.Mistake) -> Problem {
     }
 }
 
+priv fn bits(n: u64) -> str { if n == 1 { "1 bit" } else { "$n bits" } }
+
 /// A fault in the netlist as a problem, without a repair.
 priv fn from_fault(f: nomi.Fault) -> Problem {
     let want = nomi.json.digits(f.expected)
     let got = nomi.json.digits(f.actual)
     let at = f.at
     let message = match f.code {
-        .WidthMismatch => "$at mixes widths: $want bits expected, $got bits found."
-        .SelectNotOneBit => "The select of $at must be 1 bit, not $got."
+        .WidthMismatch => "$at mixes widths: expected ${bits(f.expected)}, found ${bits(f.actual)}."
+        .SelectNotOneBit => "The select of $at must be 1 bit, not $got bits."
         .SliceOutOfRange => "The bit range of $at does not fit: the limit is $want and it asks for $got."
-        .TooWide => "$at would have $got bits, and the most is 64."
-        .NotWider => "$at has $got bits, which is less than the $want bits it widens."
+        .TooWide => "$at would have ${bits(f.actual)}, and the most is 64."
+        .NotWider => "$at has ${bits(f.actual)}, which is less than the ${bits(f.expected)} it widens."
         .BadConstant => "A value of $at is $got, and the largest that fits is $want."
         .BadDepth => "The depth of $at does not fit: expected $want, found $got."
-        .BadAddressWidth => "The address of $at must be $want bits, not $got."
+        .BadAddressWidth => "The address of $at must be ${bits(f.expected)}, not $got."
         .UnknownNode => "$at refers to a signal that does not exist."
         .UnknownMemory => "$at refers to a memory that does not exist."
         .DuplicateName => "The name $at is used $got times."
