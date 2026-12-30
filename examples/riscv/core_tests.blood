@@ -1,0 +1,267 @@
+/// Runs the core with a simulated memory and compares it with PicoRV32 and with the model.
+namespace nomi.riscv
+
+/// The core in a simulator, with a memory that answers when it is told to.
+priv struct Machine {
+    circuit: nomi.Circuit
+    state: nomi.State
+    frame: nomi.Frame
+    pins: Pins
+    board: Board
+    /// How many cycles each request waits. Used in turn, then from the start again.
+    waits: Vec<u64>
+    requests: u64 = 0
+    waited: u64 = 0
+    cycles: u64 = 0
+}
+
+/// The signals a test looks at.
+@derive(Copy)
+priv struct Pins {
+    valid: nomi.NodeId
+    addr: nomi.NodeId
+    wdata: nomi.NodeId
+    wstrb: nomi.NodeId
+    trap: nomi.NodeId
+    writeback: nomi.NodeId
+    next_pc: nomi.NodeId
+}
+
+/// Why a run ended.
+@derive(Copy, Eq, Show)
+priv enum Stop { Trapped, OutOfCycles, BrokenCheck { index: u64 } }
+
+/// The node behind an output, or behind a signal inside the core.
+priv fn pin(n: nomi.Netlist, name: str) -> nomi.NodeId fails { std.NotFound } {
+    for o in n.outputs {
+        if o.name == name { return o.node }
+    }
+    let .Some(id) = n.find(name) else { fail std.NotFound {} }
+    id
+}
+
+priv fn machine(move board: Board, move waits: Vec<u64>) -> Machine fails { nomi.Faults, std.NotFound } {
+    let circuit = nomi.elaborate(build())?
+    let n = circuit.netlist()
+    let pins = Pins {
+        valid: pin(n, "mem_valid")?
+        addr: pin(n, "mem_addr")?
+        wdata: pin(n, "mem_wdata")?
+        wstrb: pin(n, "mem_wstrb")?
+        trap: pin(n, "trap")?
+        writeback: pin(n, "in_writeback")?
+        next_pc: pin(n, "next_pc")?
+    }
+    let state = nomi.State.reset(circuit)
+    let frame = nomi.Frame.new(circuit)
+    Machine { circuit: move circuit, state: move state, frame: move frame, pins, board: move board, waits: move waits }
+}
+
+/// Settles one cycle: shows the core its inputs and carries out the request it makes.
+/// `mem_valid` never depends on the inputs, so it is read before they are chosen.
+priv fn settle(mut m: Machine) {
+    nomi.evaluate(m.circuit, m.state, [0, 0], mut m.frame)
+    if m.frame.get(m.pins.valid) == 0 { return }
+    if m.waited < m.waits[m.requests % m.waits.len()] {
+        m.waited += 1
+        return
+    }
+    let address = m.frame.get(m.pins.addr)
+    let strobes = m.frame.get(m.pins.wstrb)
+    if strobes == 0 {
+        nomi.evaluate(m.circuit, m.state, [1, m.board.read(address)], mut m.frame)
+    } else {
+        m.board.write(address, strobes, m.frame.get(m.pins.wdata))
+        nomi.evaluate(m.circuit, m.state, [1, 0], mut m.frame)
+    }
+    m.waited = 0
+    m.requests += 1
+}
+
+priv fn clock_edge(mut m: Machine) {
+    m.state.advance(m.circuit, m.frame)
+    m.cycles += 1
+}
+
+/// Runs until the core traps, checking every property in every cycle.
+priv fn run(mut m: Machine, max_cycles: u64) -> Stop {
+    while m.cycles < max_cycles {
+        settle(mut m)
+        if nomi.broken_check(m.circuit, m.frame) is .Some(index) { return .BrokenCheck(index) }
+        if m.frame.get(m.pins.trap) == 1 { return .Trapped }
+        clock_edge(mut m)
+    }
+    .OutOfCycles
+}
+
+/// How slow the memory is, in ways that a request may meet: never, always, and unevenly.
+priv fn all_waits() -> Vec<Vec<u64>> { [[0], [3], [0, 2, 0, 0, 5, 1, 0]] }
+
+/// Every write must match what the real PicoRV32 wrote, whatever the memory's speed.
+priv fn check_core(group: str) needs { std.sys.Fs, std.test.Asserts }
+fails { nomi.Faults, std.NotFound, std.sys.IoError, std.Malformed, std.Overflow } {
+    for name in program_names(group)? {
+        let program = read_program(group, name)?
+        let want = expected_writes(program)
+        for waits in all_waits() {
+            let m = machine(Board.new(program.image, RAM_WORDS), waits.clone())?
+            std.test.assert_eq("$group/$name stops", run(mut m, 2_000_000), Stop.Trapped)
+            std.test.assert_eq("$group/$name writes", first_difference(m.board.writes, want), "")
+        }
+    }
+}
+
+test "the core matches PicoRV32 on its own instruction tests" {
+    provide { std.sys.Host } {
+        check_core("upstream")?
+        for name in program_names("upstream")? {
+            let program = read_program("upstream", name)?
+            let m = machine(Board.new(program.image, RAM_WORDS), [0])?
+            run(mut m, 2_000_000)
+            std.test.assert_eq("console of $name", m.board.console(), "$name..OK\n")
+        }
+    }
+}
+
+test "the core matches PicoRV32 on compiled C programs" {
+    provide { std.sys.Host } { check_core("extra")? }
+}
+
+test "the core matches PicoRV32 on trapping instructions" {
+    provide { std.sys.Host } { check_core("traps")? }
+}
+
+test "the core matches PicoRV32 on random programs" {
+    provide { std.sys.Host } { check_core("random")? }
+}
+
+test "a trapped core stays trapped and leaves the bus alone" {
+    // EBREAK, then a store that must not happen.
+    let m = machine(Board.new([0x0010_0073, 0x0000_2023], 64), [0])?
+    assert run(mut m, 100) == .Trapped
+    let requests = m.requests
+    for _ in 0..50 {
+        clock_edge(mut m)
+        settle(mut m)
+        assert m.frame.get(m.pins.trap) == 1
+        assert m.frame.get(m.pins.valid) == 0
+    }
+    assert m.requests == requests
+    assert m.board.writes.is_empty()
+}
+
+test "the circuit is valid and every node has its own name" {
+    let circuit = nomi.elaborate(build())?
+    assert circuit.inputs().len() == 2
+    let names: Set<str> = []
+    for node in circuit.netlist().nodes { assert names.insert(node.name.clone()) }
+}
+
+/// Memory for the lockstep tests: small, so that random addresses often hit code.
+priv const SMALL_RAM: u64 = 256
+
+/// Mostly valid instructions of every kind, with small offsets so that programs go on for a while.
+priv fn draw_instruction(mut t: std.Tape) -> u64 {
+    // About one word in 30 is anything at all.
+    if t.pick(30) == 0 { return t.pick(1u64 << 32) }
+    let rd = t.pick(32) << 7
+    let rs1 = t.pick(32) << 15
+    let rs2 = t.pick(32) << 20
+    let funct3 = t.pick(8)
+    let registers = rd | rs1 | rs2
+    match t.pick(9) {
+        0 => registers | funct3 << 12 | (if (funct3 == 0 || funct3 == 5) && t.bool() { 1u64 << 30 } else { 0 }) | 0x33
+        1 | 2 => {
+            let high = if funct3 == 1 { 0 } else { if funct3 == 5 { t.pick(2) << 30 } else { t.pick(128) << 25 } }
+            registers | high | funct3 << 12 | 0x13
+        }
+        3 => rd | t.pick(1u64 << 20) << 12 | 0x37
+        4 => rd | t.pick(1u64 << 20) << 12 | 0x17
+        // Loads and stores from register 0, at any offset below 1 KiB that fits the size.
+        5 => {
+            let kind = t.pick(5)
+            let width = if kind > 2 { kind + 1 } else { kind }
+            rd | (t.pick(1024) >> (width % 4) << (width % 4)) << 20 | width << 12 | 0x03
+        }
+        6 => {
+            let size = t.pick(3)
+            let offset = t.pick(1024) >> size << size
+            rs2 | (offset >> 5) << 25 | (offset % 32) << 7 | size << 12 | 0x23
+        }
+        7 => {
+            // Forward by up to 7 instructions.
+            let condition = if funct3 == 2 || funct3 == 3 { 0 } else { funct3 }
+            rs1 | rs2 | (1 + t.pick(7)) << 9 | condition << 12 | 0x63
+        }
+        _ => rd | (1 + t.pick(7)) << 22 | 0x6f
+    }
+}
+
+/// Runs the core and the model side by side, and compares every register after every instruction.
+/// Returns how many instructions ran.
+priv fn lockstep(mut t: std.Tape, limit: u64) -> u64 needs { std.test.Asserts } fails { nomi.Faults, std.NotFound } {
+    let image: Vec<u64> = []
+    for _ in 0..SMALL_RAM { image.push(draw_instruction(mut t)) }
+    let model = Model.new()
+    let model_board = Board.new(image, SMALL_RAM)
+    let m = machine(Board.new(image, SMALL_RAM), [t.pick(3), t.pick(3), t.pick(3)])?
+    // The first writeback belongs to reset, not to an instruction.
+    settle(mut m)
+    clock_edge(mut m)
+    let count: u64 = 0
+    while count < limit {
+        settle(mut m)
+        assert nomi.broken_check(m.circuit, m.frame) is .None
+        if m.frame.get(m.pins.trap) == 1 {
+            model.step(mut model_board)
+            assert model.trapped
+            break
+        }
+        let finishing = m.frame.get(m.pins.writeback) == 1
+        clock_edge(mut m)
+        if finishing {
+            model.step(mut model_board)
+            count += 1
+            assert !model.trapped
+            assert m.frame.get(m.pins.next_pc) == model.pc
+            assert m.state.mems[0] == model.x
+            assert m.board.writes.len() == model_board.writes.len()
+        }
+    }
+    assert m.board.writes == model_board.writes
+    count
+}
+
+test "the core and the model agree on random instructions" (seed: u64, mut t: std.Tape) {
+    let _ = lockstep(mut t, 60)?
+}
+
+test "the core and the model agree on many random programs" {
+    let total: u64 = 0
+    for seed in 0..200 {
+        let t = std.tape.fresh(seed)
+        total += lockstep(mut t, 300)?
+    }
+    // Guards against programs that all stop at once and so check nothing.
+    assert total > 2000
+}
+
+test "sorting reaches every cover" {
+    provide { std.sys.Host } {
+        let m = machine(Board.new(read_program("extra", "sort")?.image, RAM_WORDS), [0])?
+        let properties = m.circuit.netlist().properties.clone()
+        let reached: Set<str> = []
+        let stopped = false
+        while !stopped && m.cycles < 200_000 {
+            settle(mut m)
+            for p in properties {
+                if p.kind == .Cover && m.frame.get(p.cond) == 1 { reached.insert(p.name.clone()) }
+            }
+            stopped = m.frame.get(m.pins.trap) == 1
+            clock_edge(mut m)
+        }
+        for p in properties {
+            if p.kind == .Cover { std.test.assert_eq("${p.name} is reached", reached.contains(p.name), true) }
+        }
+    }
+}
