@@ -1,0 +1,7 @@
+namespace nomi.examples_json
+
+test "the JSON files are up to date" {
+    provide { std.sys.Host } {
+        for s in samples() { assert std.sys.Fs.read_text("examples/json/${s.file}")? == nomi.json.encode_lines(s.net) }
+    }
+}

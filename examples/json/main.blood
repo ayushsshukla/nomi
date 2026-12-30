@@ -1,0 +1,35 @@
+/// Keeps the JSON files in this folder equal to the circuits in `examples/circuits`.
+///
+/// `blood run nomi.examples_json.main` writes them, from the top of the repository.
+namespace nomi.examples_json
+
+pub struct Sample { pub file: str, pub net: nomi.Netlist }
+
+/// Every file and the circuit in it. All FIFOs are 1 bit wide and 2 deep.
+pub fn samples() -> Vec<Sample> {
+    let fifo = nomi.circuits.sync_fifo_with_order_check(1, 2)
+    fifo.name = "sync_fifo"
+    let broken = nomi.circuits.broken_fifo_with_order_check(1, 2, .WriteEnableDropped)
+    broken.name = "broken_fifo"
+    let shift = nomi.circuits.shift_fifo(1, 2)
+    // The order check of the others has one more input. With an unused one here, `equiv` can compare them.
+    shift.nodes.push(nomi.Node { name: "mark", width: 1, op: .Input })
+    [
+        Sample { file: "sync_fifo.json", net: move fifo },
+        Sample { file: "broken_fifo.json", net: move broken },
+        Sample { file: "shift_fifo.json", net: move shift },
+        Sample { file: "rr_arbiter.json", net: nomi.circuits.rr_arbiter(3) },
+    ]
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        for s in samples() { std.sys.write_text("examples/json/${s.file}", nomi.json.encode_lines(s.net))? }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot write $path")
+            1
+        }
+    }
+}

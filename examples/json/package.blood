@@ -1,0 +1,7 @@
+/// Writes the example circuits as JSON files, for the `nomi` command and for agents.
+Package {
+    name: "nomi.examples_json"
+    entry: "nomi.examples_json.main"
+    caps: [.Fs, .Stdio]
+    deps: [Dep { name: "nomi" }, Dep { name: "nomi.json" }, Dep { name: "nomi.circuits" }]
+}
