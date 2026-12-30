@@ -4,27 +4,11 @@ namespace nomi.riscv
 /// 128 KiB, like the memory the logs were recorded with.
 priv const RAM_WORDS: u64 = 32768
 
-/// The only programs where this core and PicoRV32 differ on purpose. PicoRV32 lets a misaligned
-/// store reach the bus, at the address rounded down, and only then traps. This core does not.
-priv fn is_misaligned_store(name: str) -> bool {
-    match name {
-        "sw_misaligned_1" | "sw_misaligned_2" | "sh_misaligned_1" | "sh_misaligned_3" => true
-        _ => false
-    }
-}
-
 priv struct Program {
     name: str
     image: Vec<u64>
     /// What PicoRV32 wrote.
     writes: Vec<Access>
-}
-
-/// What this core has to write: the same, without the write of a misaligned store.
-priv fn expected_writes(p: Program) -> Vec<Access> {
-    let writes = p.writes.clone()
-    if is_misaligned_store(p.name) { writes.truncate(writes.len() - 1) }
-    writes
 }
 
 /// `blood test` may start in the workspace or in this package.

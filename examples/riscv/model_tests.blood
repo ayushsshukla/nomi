@@ -8,7 +8,7 @@ priv fn check_model(group: str) needs { std.sys.Fs, std.test.Asserts } fails { s
         let model = Model.new()
         model.run(mut board, 1_000_000)
         assert model.trapped
-        std.test.assert_eq("$group/$name", first_difference(board.writes, expected_writes(program)), "")
+        std.test.assert_eq("$group/$name", first_difference(board.writes, program.writes), "")
     }
 }
 

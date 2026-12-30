@@ -102,11 +102,10 @@ priv fn check_core(group: str) needs { std.sys.Fs, std.test.Asserts }
 fails { nomi.Faults, std.NotFound, std.sys.IoError, std.Malformed, std.Overflow } {
     for name in program_names(group)? {
         let program = read_program(group, name)?
-        let want = expected_writes(program)
         for waits in all_waits() {
             let m = machine(Board.new(program.image, RAM_WORDS), waits.clone())?
             std.test.assert_eq("$group/$name stops", run(mut m, 2_000_000), Stop.Trapped)
-            std.test.assert_eq("$group/$name writes", first_difference(m.board.writes, want), "")
+            std.test.assert_eq("$group/$name writes", first_difference(m.board.writes, program.writes), "")
         }
     }
 }

@@ -23,7 +23,8 @@ pub fn Model.run(mut m: Model, mut board: Board, limit: u64) -> u64 {
     count
 }
 
-/// Runs one instruction. A trapping instruction changes nothing but `trapped`.
+/// Runs one instruction. A trapping instruction changes nothing but `trapped`, except that a
+/// misaligned store still writes, at the address rounded down, as PicoRV32 does.
 pub fn Model.step(mut m: Model, mut board: Board) {
     if m.trapped { return }
     let word = board.read(m.pc)
@@ -91,14 +92,14 @@ priv fn Model.load(mut m: Model, board: Board, funct3: u64, address: u64, rd: u6
 }
 
 priv fn Model.store(mut m: Model, mut board: Board, size: u64, address: u64, value: u64, next: u64) {
-    if size > 2 || address % (1u64 << size) != 0 {
+    if size > 2 {
         m.trapped = true
         return
     }
-    let offset = address % 4
+    let offset = address % 4 >> size << size
     let bytes = (1u64 << (1u64 << size)) - 1
-    board.write(address - offset, bytes << offset, (value << (8 * offset)) & LOW)
-    m.finish(0, .None, next)
+    board.write(address - address % 4, bytes << offset, (value << (8 * offset)) & LOW)
+    if address % (1u64 << size) != 0 { m.trapped = true } else { m.finish(0, .None, next) }
 }
 
 /// The arithmetic behind both register and immediate operations. `other` means SUB or SRA.
