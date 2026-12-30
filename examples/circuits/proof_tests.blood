@@ -1,0 +1,107 @@
+/// Proofs, comparisons and mutation runs on the example circuits.
+///
+/// The state counts do not come from nomi. Those of the memory FIFO, the arbiter and the slice
+/// were worked out by a separate program, and the others follow from the formulas given here.
+namespace nomi.circuits
+
+/// Every check is proved, over exactly `states` states, and every cover is reached.
+priv fn assert_proved(move net: nomi.Netlist, states: u64) fails { nomi.Faults } {
+    let r = nomi.check.prove(nomi.elaborate(move net)?)
+    let found: u64 = if r.verdict is .Proved { states: n, .. } { n } else { 0 }
+    assert found == states
+    assert r.is_proved()
+    assert r.missed_covers().is_empty()
+    assert r.dead_ends == 0
+}
+
+test "the memory FIFO is proved" {
+    assert_proved(sync_fifo(1, 2), 48)?
+    assert_proved(sync_fifo(1, 4), 640)?
+}
+
+test "the memory FIFO keeps its items in order" {
+    assert_proved(sync_fifo_with_order_check(1, 2), 144)?
+    assert_proved(sync_fifo_with_order_check(1, 4), 2816)?
+    assert_proved(sync_fifo_with_order_check(2, 2), 576)?
+}
+
+test "the shift FIFO is proved" {
+    // Free slots are 0, so there is one state for each possible content: 1 + 2 + 4, and so on.
+    assert_proved(shift_fifo(1, 2), 7)?
+    assert_proved(shift_fifo(1, 4), 31)?
+    assert_proved(shift_fifo(2, 2), 21)?
+}
+
+test "the arbiter is proved fair" {
+    let counts: Vec<u64> = [4, 18, 96, 600]
+    for i in 0..counts.len() { assert_proved(rr_arbiter(i + 2), counts[i])? }
+}
+
+test "the Gray counter is proved" {
+    // Everything follows from the count and from whether the last cycle stepped.
+    let widths: Vec<nomi.Width> = [1, 2, 4, 8]
+    for w in widths { assert_proved(gray_counter(w), 2 * (nomi.mask(w) + 1))? }
+}
+
+test "the handshake slice is proved" {
+    // The last cycle took an item, stalled, or did neither, each with any data: 3 times 2^width.
+    assert_proved(handshake_slice(1), 6)?
+    assert_proved(handshake_slice(2), 12)?
+    assert_proved(handshake_slice(3), 24)?
+}
+
+test "the two FIFOs are proved to be the same" {
+    let depths: Vec<u64> = [2, 4]
+    for d in depths {
+        let shift = nomi.elaborate(shift_fifo(1, d))?
+        let sync = nomi.elaborate(sync_fifo(1, d))?
+        let r = nomi.check.equiv(shift, sync)?
+        assert r.is_proved() && r.checks == 4
+        assert nomi.check.equiv(sync, shift)?.is_proved()
+    }
+}
+
+/// The failing property and its cycle, or "" when there is none.
+priv fn broken_at(r: nomi.check.Report) -> (str, u64) {
+    if r.verdict is .Violated { property, cycle, .. } { (property.clone(), cycle) } else { ("", 0) }
+}
+
+/// Where the checks, the checks with the order check, and the comparison with `shift_fifo` fail.
+priv fn assert_found(depth: u64, bug: FifoBug, plain: (str, u64), order: (str, u64), compared: (str, u64)) fails { nomi.Faults, nomi.check.PortsDiffer } {
+    let bad = nomi.elaborate(broken_fifo(1, depth, bug))?
+    let bad_order = nomi.elaborate(broken_fifo_with_order_check(1, depth, bug))?
+    let good = nomi.elaborate(shift_fifo(1, depth))?
+    assert broken_at(nomi.check.prove(bad)) == plain
+    assert broken_at(nomi.check.prove(bad_order)) == order
+    assert broken_at(nomi.check.equiv(good, bad)?) == compared
+}
+
+test "each planted bug is found by the shortest run" {
+    assert_found(2, .PushWhenFull, ("count_in_bounds", 3), ("count_in_bounds", 3), ("full", 3))?
+    assert_found(4, .PushWhenFull, ("count_in_bounds", 5), ("count_in_bounds", 5), ("full", 5))?
+    assert_found(2, .PointerWrapsEarly, ("count_matches_pointers", 1), ("count_matches_pointers", 1), ("dout", 2))?
+    assert_found(4, .PointerWrapsEarly, ("count_matches_pointers", 3), ("count_matches_pointers", 3), ("dout", 4))?
+    assert_found(2, .PushPopCountsUp, ("count_matches_pointers", 2), ("count_matches_pointers", 2), ("full", 2))?
+    assert_found(4, .PushPopCountsUp, ("count_matches_pointers", 2), ("count_matches_pointers", 2), ("count", 2))?
+    // Fill the FIFO, let one stray write land, and look at the head.
+    assert_found(2, .WriteEnableDropped, ("", 0), ("order_kept", 3), ("dout", 3))?
+    assert_found(4, .WriteEnableDropped, ("", 0), ("order_kept", 5), ("dout", 5))?
+}
+
+test "a proof can miss a bug that no check describes" {
+    let bad = nomi.elaborate(broken_fifo(1, 4, .WriteEnableDropped))?
+    assert nomi.check.prove(bad).is_proved()
+}
+
+test "mutation shows what the order check adds" {
+    let depths: Vec<u64> = [2, 4]
+    for d in depths {
+        let plain = nomi.check.mutate(nomi.elaborate(sync_fifo(1, d))?)
+        assert plain.text().starts_with("Tried 25 of 25 changes: 23 caught, 2 missed, 0 without effect, 0 undecided.")
+        for m in plain.mutants {
+            if m.outcome is .Missed { output, .. } { assert m.at == "slots" && output == "dout" }
+        }
+        let order = nomi.check.mutate(nomi.elaborate(sync_fifo_with_order_check(1, d))?)
+        assert order.text() == "Tried 25 of 25 changes: 25 caught, 0 missed, 0 without effect, 0 undecided."
+    }
+}
