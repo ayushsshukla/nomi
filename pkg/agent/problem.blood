@@ -5,6 +5,8 @@ namespace nomi.agent
 /// `nomi.FaultCode` or `nomi.json.MistakeCode`.
 @derive(Copy, Eq, Show)
 pub enum RefusalCode {
+    /// The request itself is not of the right form.
+    BadRequest
     /// No circuit is loaded under this id.
     UnknownCircuit
     /// The circuit has changed since `base_rev`. Look at it again, then patch the current revision.
@@ -29,6 +31,7 @@ pub enum RefusalCode {
 
 pub fn RefusalCode.text(c: RefusalCode) -> str {
     match c {
+        .BadRequest => "bad_request"
         .UnknownCircuit => "unknown_circuit"
         .StaleRev => "stale_rev"
         .SpecLocked => "spec_locked"

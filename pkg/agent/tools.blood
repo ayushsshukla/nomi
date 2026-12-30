@@ -1,0 +1,55 @@
+/// The operations as a list, for programs that pass on JSON.
+namespace nomi.agent
+
+/// One operation, with the schema of its request.
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub schema: std.json.Value
+    /// Whether it leaves every circuit as it is.
+    pub read_only: bool
+}
+
+/// An answer as JSON. `ok` is false for a refusal.
+pub struct Answer { pub ok: bool, pub json: str }
+
+priv fn tool<T: std.JsonSchema>(name: str, read_only: bool, description: str) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), schema: std.JsonSchema.json_schema<T>(), read_only }
+}
+
+/// Every operation `Session.answer` knows.
+pub fn tools() -> Vec<Tool> {
+    [
+        tool<LoadRequest>("load", false, "Load a circuit under an id. Mistakes are listed all at once, and a circuit with mistakes can still be patched."),
+        tool<ShowRequest>("show", true, "Show a circuit's ports, registers and properties, or one signal with its readers and the signals that affect it."),
+        tool<PatchRequest>("patch", false, "Apply edits to the revision in base_rev, all or none. Properties and the logic only they use cannot be changed."),
+        tool<ElaborateRequest>("elaborate", true, "Check whether a circuit is valid and list every mistake."),
+        tool<SimRequest>("sim", true, "Run a circuit from reset with chosen inputs. Lists only changes and stops at the first broken check."),
+    ]
+}
+
+/// The JSON of a refusal, as `Session.answer` gives it.
+pub fn Refused.answer(r: Refused) -> Answer { Answer { ok: false, json: std.json.encode(r) } }
+
+/// Runs the operation called `name` on a JSON request. `.None` when there is no such operation.
+pub fn Session.answer(mut s: Session, name: str, request: str) -> Option<Answer> {
+    try {
+        let json = match name {
+            "load" => std.json.encode(s.load(std.json.decode<LoadRequest>(request)?)?)
+            "show" => std.json.encode(s.show(std.json.decode<ShowRequest>(request)?)?)
+            "patch" => std.json.encode(s.patch(std.json.decode<PatchRequest>(request)?)?)
+            "elaborate" => std.json.encode(s.elaborate(std.json.decode<ElaborateRequest>(request)?)?)
+            "sim" => std.json.encode(s.sim(std.json.decode<SimRequest>(request)?)?)
+            _ => return .None
+        }
+        .Some(Answer { ok: true, json })
+    } catch {
+        Refused { problems, more, rev } => .Some(Refused { problems: problems.clone(), more, rev: rev.clone() }.answer())
+        std.json.Bad { field, expected, at, .. } => {
+            let p = refusal(.BadRequest, "", "The request does not fit: expected $expected at byte $at.")
+            p.place = field.clone() ?? ""
+            p.expected = expected.clone()
+            .Some(Refused { problems: [p] }.answer())
+        }
+    }
+}

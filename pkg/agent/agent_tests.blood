@@ -192,3 +192,10 @@ test "limits hold" {
     let r = LoadRequest { id: "a", circuit: body(huge)? }
     assert (try s.load(r)) is .Err(e) && e.problems[0].code == "over_limit"
 }
+
+test "the example patch in the guide is a valid request" {
+    let parts = GUIDE.split("```json\n")
+    let _ = body(parts[1].split("```")[0])?
+    let r = std.json.decode<PatchRequest>(parts[2].split("```")[0])?
+    assert r.edits.len() == 2
+}
