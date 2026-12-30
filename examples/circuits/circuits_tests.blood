@@ -1,0 +1,144 @@
+/// Structure only: these tests read the netlists and run nothing.
+namespace nomi.circuits
+
+const BUGS: [FifoBug; 4] = [.PushWhenFull, .WriteEnableDropped, .PointerWrapsEarly, .PushPopCountsUp]
+
+test "every circuit is well formed" {
+    let widths: Vec<nomi.Width> = [1, 8]
+    let depths: Vec<u64> = [2, 4, 16]
+    for w in widths {
+        for d in depths {
+            assert_well_formed(sync_fifo(w, d))
+            assert_well_formed(sync_fifo_with_order_check(w, d))
+            assert_well_formed(shift_fifo(w, d))
+            for bug in BUGS {
+                assert_well_formed(broken_fifo(w, d, bug))
+                assert_well_formed(broken_fifo_with_order_check(w, d, bug))
+            }
+        }
+        assert_well_formed(gray_counter(w))
+        assert_well_formed(handshake_slice(w))
+    }
+    for n in 2..=8 { assert_well_formed(rr_arbiter(n)) }
+}
+
+test "the FIFOs share their ports" {
+    let good = sync_fifo(8, 4)
+    let want = port_list(good)
+    assert want == "push:1 pop:1 din:8 | dout:8 full:1 empty:1 count:3"
+    assert port_list(shift_fifo(8, 4)) == want
+    for bug in BUGS { assert port_list(broken_fifo(8, 4, bug)) == want }
+}
+
+test "the order check adds one input" {
+    let net = sync_fifo_with_order_check(8, 4)
+    assert port_list(net) == "push:1 pop:1 din:8 mark:1 | dout:8 full:1 empty:1 count:3"
+    assert has_property(net, "order_kept", .Check)
+    assert !has_property(sync_fifo(8, 4), "order_kept", .Check)
+}
+
+test "properties have the documented names" {
+    let fifo = sync_fifo(8, 4)
+    assert has_property(fifo, "not_full_and_empty", .Check)
+    assert has_property(fifo, "count_in_bounds", .Check)
+    assert has_property(fifo, "count_matches_pointers", .Check)
+    assert has_property(fifo, "reaches_full", .Cover)
+    assert has_property(fifo, "wraps", .Cover)
+    assert has_property(fifo, "push_and_pop", .Cover)
+    let arbiter = rr_arbiter(4)
+    assert has_property(arbiter, "at_most_one_grant", .Check)
+    assert has_property(arbiter, "grant_implies_request", .Check)
+    assert has_property(arbiter, "request_implies_grant", .Check)
+    assert has_property(arbiter, "fair_3", .Check)
+    assert !has_property(arbiter, "fair_4", .Check)
+    assert has_property(gray_counter(4), "one_bit_per_step", .Check)
+    assert has_property(handshake_slice(8), "valid_holds_until_ready", .Check)
+    assert has_property(handshake_slice(8), "data_stable_until_ready", .Check)
+}
+
+priv fn has_property(net: nomi.Netlist, name: str, kind: nomi.PropertyKind) -> bool {
+    for p in net.properties {
+        if p.name == name && p.kind == kind { return true }
+    }
+    false
+}
+
+/// Inputs, then outputs, each with its width.
+priv fn port_list(net: nomi.Netlist) -> str {
+    let s = ""
+    for n in net.nodes {
+        if n.op is .Input { s.push("${n.name}:${n.width.to_u64()} ") }
+    }
+    s.push("|")
+    for o in net.outputs { s.push(" ${o.name}:${width_of(net, o.node)}") }
+    s
+}
+
+priv fn width_of(net: nomi.Netlist, id: nomi.NodeId) -> u64 { net.node(id).width.to_u64() }
+
+/// The rules `elaborate` will enforce, apart from the search for loops.
+priv fn assert_well_formed(net: nomi.Netlist) {
+    let names: Set<str> = Set.new()
+    for n in net.nodes {
+        assert names.insert(n.name.clone())
+        assert_node(net, n)
+    }
+    for m in net.mems {
+        let .Some(w) = m.write else {
+            assert false
+            return
+        }
+        assert width_of(net, w.en) == 1
+        assert width_of(net, w.addr) == nomi.addr_width(m.depth).to_u64()
+        assert width_of(net, w.data) == m.width.to_u64()
+    }
+    let titles: Set<str> = Set.new()
+    for p in net.properties {
+        assert titles.insert(p.name.clone())
+        assert width_of(net, p.cond) == 1
+    }
+    for o in net.outputs {
+        // An output must not clash with a different signal, or the Verilog would be ambiguous.
+        assert names.insert(o.name.clone())
+        if o.valid_when is .Some(v) { assert width_of(net, v) == 1 }
+    }
+}
+
+priv fn assert_node(net: nomi.Netlist, n: nomi.Node) {
+    let w = n.width.to_u64()
+    n.op.each_input { id => assert id.index.to_u64() < net.nodes.len() }
+    match n.op {
+        .Input => {}
+        .Const(value) => assert value <= nomi.mask(n.width)
+        .Reg { reset, next, en } => {
+            assert reset <= nomi.mask(n.width)
+            assert next.is_some()
+            if next is .Some(id) { assert width_of(net, id) == w }
+            if en is .Some(id) { assert width_of(net, id) == 1 }
+        }
+        .Read { mem, addr } => {
+            let m = net.mems[mem.index.to_u64()]
+            assert w == m.width.to_u64()
+            assert width_of(net, addr) == nomi.addr_width(m.depth).to_u64()
+        }
+        .Unary { op, a } => {
+            let same = op is .Not | .Neg
+            assert w == (if same { width_of(net, a) } else { 1 })
+        }
+        .Binary { op, a, b } => {
+            if !(op is .Shl | .ShrU | .ShrS) { assert width_of(net, a) == width_of(net, b) }
+            let one_bit = op is .Eq | .Ne | .LtU | .LtS | .GeU | .GeS
+            assert w == (if one_bit { 1 } else { width_of(net, a) })
+        }
+        .Slice { a, hi, lo } => {
+            assert hi >= lo && hi.to_u64() < width_of(net, a)
+            assert w == hi.to_u64() - lo.to_u64() + 1
+        }
+        .Concat { hi, lo } => assert w == width_of(net, hi) + width_of(net, lo)
+        .Mux { sel, yes, no } => {
+            assert width_of(net, sel) == 1
+            assert width_of(net, yes) == w && width_of(net, no) == w
+        }
+        .Zext(a) | .Sext(a) => assert width_of(net, a) < w
+    }
+}
