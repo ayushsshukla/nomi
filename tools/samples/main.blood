@@ -1,0 +1,95 @@
+/// Writes a sample circuit as Verilog, with random inputs and what nomi's own simulator makes of them.
+///
+/// `blood run nomi.samples.main -- NAME OUT_DIR [CYCLES] [SEED]`, where NAME is `counter`,
+/// `operators`, or a number that picks a random circuit. It writes `dut.v`, and `stimulus.txt`
+/// and `nomi.txt` in the format of tools/verilog/cxxrtl.sh.
+namespace nomi.samples
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return usage() }
+        let cycles = number(args, 2, 1000) ?? 0
+        let seed = number(args, 3, 1) ?? 0
+        let .Some(net) = sample(args[0]) else { return usage() }
+        let c = nomi.elaborate(move net) catch {
+            nomi.Faults { list } => {
+                for f in list { std.sys.Stdio.eprintln("${f.code.text()}: ${f.at}") }
+                return 1
+            }
+        }
+        let (stimulus, answers) = run(c, cycles, seed)
+        let dir = args[1].clone()
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "dut.v"), nomi.emit.verilog(c))?
+        std.sys.write_text(std.path.join(dir, "stimulus.txt"), stimulus)?
+        std.sys.write_text(std.path.join(dir, "nomi.txt"), answers)?
+        0
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: nomi.samples counter|operators|NUMBER OUT_DIR [CYCLES] [SEED]")
+    2
+}
+
+priv fn number(args: Vec<str>, at: u64, otherwise: u64) -> Option<u64> {
+    let .Some(text) = args.get_view(at) else { return .Some(otherwise) }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn sample(name: str) -> Option<nomi.Netlist> {
+    match name {
+        "counter" => .Some(counter())
+        "operators" => .Some(operators())
+        _ => {
+            let .Some(seed) = (try std.num.parse_u64(name)).ok() else { return .None }
+            .Some(random_circuit(seed))
+        }
+    }
+}
+
+/// Runs `c` on random inputs. Gives the inputs and the outputs of each cycle as text.
+priv fn run(c: nomi.Circuit, cycles: u64, seed: u64) -> (str, str) {
+    let n = c.netlist()
+    let rng = std.rand.seeded(seed)
+    let given = std.text.Builder.new()
+    let seen = std.text.Builder.new()
+    given.push_line(std.text.join([n.node(id).name.clone() for id in c.inputs()], " "))
+    seen.push_line(std.text.join([o.name.clone() for o in n.outputs], " "))
+
+    let state = nomi.State.reset(c)
+    let frame = nomi.Frame.new(c)
+    for _ in 0..cycles {
+        let inputs: Vec<u64> = []
+        for id in c.inputs() { inputs.push(random_value(mut rng, n.node(id).width)) }
+        nomi.evaluate(c, state, inputs, mut frame)
+        push_row(mut given, inputs)
+        push_row(mut seen, [frame.get(o.node) for o in n.outputs])
+        state.advance(c, frame)
+    }
+    (given.finish(), seen.finish())
+}
+
+priv fn push_row(mut out: std.text.Builder, values: [u64]) {
+    for i in 0..values.len() {
+        if i > 0 { out.push_byte(' ') }
+        let digits: u64 = 1
+        while digits < 16 && values[i] >> (digits * 4) != 0 { digits += 1 }
+        out.push_hex(values[i], digits, .Lower)
+    }
+    out.push_byte('\n')
+}
+
+/// Often near an edge, and often small enough to be a useful shift amount.
+priv fn random_value(mut rng: std.rand.Rng, w: nomi.Width) -> u64 {
+    let top = nomi.mask(w)
+    let bits = w.to_u64()
+    let edges = [0u64, 1, top, top - 1, top >> 1, (top >> 1) ^ top, bits - 1, bits, bits + 1]
+    let x = match rng.below(6) {
+        0 => edges[rng.below(edges.len())]
+        1 | 2 => rng.below(2 * bits)
+        _ => rng.next()
+    }
+    x & top
+}

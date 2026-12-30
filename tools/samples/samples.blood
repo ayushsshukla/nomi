@@ -1,0 +1,92 @@
+/// Circuits that between them use every operator, register form and memory form.
+namespace nomi.samples
+
+/// Counts up by one while `en` is 1.
+pub fn counter() -> nomi.Netlist {
+    let b = nomi.Builder.new("counter")
+    let en = b.input("en", 1)
+    let count = b.reg("count", 4)
+    let one = b.lit(1, 4)
+    let next = b.add(count, one)
+    b.drive_when(count, en, next)
+    let full = b.eq_lit(count, 15)
+    b.output("count", count)
+    b.output("full", full)
+    b.finish()
+}
+
+/// Every operator at several widths, then registers and memories.
+/// `tools/verilog/operators.py` works out the same outputs on its own.
+pub fn operators() -> nomi.Netlist {
+    let b = nomi.Builder.new("operators")
+    let amount = b.input("amount", 3)
+    let sel = b.input("sel", 1)
+    for w in [1u8, 2, 7, 8, 33, 63, 64] { at_width(mut b, nomi.Width(w), amount, sel) }
+    storage(mut b, sel)
+    b.finish()
+}
+
+priv fn at_width(mut b: nomi.Builder, w: nomi.Width, amount: nomi.Wire, sel: nomi.Wire) {
+    let bits = w.to_u64()
+    let x = b.input("x$bits", w)
+    let y = b.input("y$bits", w)
+    let k = b.lit(0xa5a5_a5a5_a5a5_a5a5, w)
+    let outs: Vec<(str, nomi.Wire)> = [
+        ("not", b.not(x)), ("neg", b.neg(x)), ("all", b.all(x)), ("any", b.any(x)), ("parity", b.parity(x))
+        ("and", b.and(x, y)), ("or", b.or(x, y)), ("xor", b.xor(x, y))
+        ("add", b.add(x, y)), ("sub", b.sub(x, y)), ("mul", b.mul(x, y))
+        ("eq", b.eq(x, y)), ("ne", b.ne(x, y))
+        ("ltu", b.ltu(x, y)), ("lts", b.lts(x, y)), ("geu", b.geu(x, y)), ("ges", b.ges(x, y))
+        ("shl", b.shl(x, y)), ("shru", b.shru(x, y)), ("shrs", b.shrs(x, y))
+        ("shl3", b.shl(x, amount)), ("shru3", b.shru(x, amount)), ("shrs3", b.shrs(x, amount))
+        ("mux", b.mux(sel, x, y)), ("top", b.bit(x, w - 1)), ("low", b.bit(x, 0)), ("whole", b.slice(x, w - 1, 0))
+        ("mid", b.slice(x, w - 1, w / 2)), ("mid_k", b.slice(k, w - 1, w / 2))
+        ("lts_k", b.lts(x, k)), ("shrs_k", b.shrs(k, amount)), ("neg_k", b.neg(k)), ("sub_k", b.sub(k, x))
+    ]
+    if bits <= 32 {
+        outs.push(("concat", b.concat(x, y)))
+        outs.push(("concat_k", b.concat(k, x)))
+    }
+    if bits < 64 {
+        outs.push(("zext", b.zext(x, 64)))
+        outs.push(("sext", b.sext(x, 64)))
+        outs.push(("sext_k", b.sext(k, 64)))
+        outs.push(("zext1", b.zext(x, nomi.Width(w + 1))))
+        outs.push(("sext1", b.sext(x, nomi.Width(w + 1))))
+    }
+    for o in outs { b.output("${o.0}_$bits", o.1) }
+}
+
+priv fn storage(mut b: nomi.Builder, sel: nomi.Wire) {
+    let addr = b.input("addr", 3)
+    let data = b.input("data", 8)
+
+    // Two registers that swap, so each reads the other's old value.
+    let p = b.reg("p", 8, 0x12)
+    let q = b.reg("q", 8, 0xfe)
+    b.drive(p, q)
+    b.drive_when(q, sel, p)
+    let sum = b.reg("sum", 8, 3)
+    let more = b.add(sum, data)
+    b.drive_when(sum, sel, more)
+    let still = b.reg("still", 8, 0x5a)
+
+    // Five words, so three of the eight addresses are past the end.
+    let ram = b.mem("ram", 8, 5, [0x11, 0x22])
+    b.write(ram, sel, addr, data)
+    let rom = b.mem("rom", 33, 3, [1, 0x1_ffff_ffff, 0x1_2345_6789])
+    let low = b.bit(data, 0)
+    let one = b.mem("one", 1, 1)
+    b.write(one, sel, low, b.bit(data, 1))
+    let full = b.mem("full", 8, 8, [1, 2, 3, 4, 5, 6, 7, 8])
+    b.write(full, low, addr, data)
+
+    b.output("p_out", p)
+    b.output("q", q)
+    b.output("sum", sum)
+    b.output("still", still)
+    b.output("ram_at", b.read(ram, addr))
+    b.output("rom_at", b.read(rom, b.slice(addr, 1, 0)))
+    b.output("one_at", b.read(one, b.bit(addr, 0)))
+    b.output("full_at", b.read(full, addr))
+}

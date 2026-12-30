@@ -1,0 +1,135 @@
+/// Random valid circuits, for finding cases nobody thought of.
+namespace nomi.samples
+
+/// The circuit being grown: `wires` holds every signal made so far.
+priv struct Growth {
+    b: nomi.Builder
+    rng: std.rand.Rng
+    wires: Vec<nomi.Wire>
+}
+
+/// A circuit that depends only on `seed`, with inputs, registers, memories and about 150 operators.
+pub fn random_circuit(seed: u64) -> nomi.Netlist {
+    let g = Growth { b: nomi.Builder.new("random_$seed"), rng: std.rand.seeded(seed), wires: [] }
+    for i in 0..5 {
+        let w = any_width(mut g)
+        let x = g.b.input("in$i", w)
+        g.wires.push(x)
+    }
+    let regs: Vec<nomi.Wire> = []
+    for i in 0..6 {
+        let w = any_width(mut g)
+        let r = g.b.reg("r$i", w, g.rng.next())
+        regs.push(r)
+        g.wires.push(r)
+    }
+    let mems: Vec<(nomi.MemId, nomi.Width, u64)> = []
+    for i in 0..3 {
+        let w = any_width(mut g)
+        let depth = 1 + g.rng.below(20)
+        let init: Vec<u64> = []
+        for _ in 0..g.rng.below(depth + 1) { init.push(g.rng.next() & nomi.mask(w)) }
+        mems.push((g.b.mem("m$i", w, depth, move init), w, depth))
+    }
+
+    for _ in 0..150 {
+        let made = any_operator(mut g, mems)
+        g.wires.push(made)
+    }
+
+    for i in 0..regs.len() {
+        let next = pick(mut g, regs[i].width)
+        // One register in eight never changes, and half of the others have an enable.
+        match g.rng.below(8) {
+            0 => {}
+            1 | 2 | 3 | 4 => {
+                let en = pick(mut g, 1)
+                g.b.drive_when(regs[i], en, next)
+            }
+            _ => g.b.drive(regs[i], next)
+        }
+    }
+    for m in mems {
+        // One memory in four has no write port.
+        if g.rng.below(4) == 0 { continue }
+        let en = pick(mut g, 1)
+        let addr = pick(mut g, nomi.addr_width(m.2))
+        let data = pick(mut g, m.1)
+        g.b.write(m.0, en, addr, data)
+    }
+    for i in 0..g.wires.len() {
+        if i < 11 || g.rng.below(2) == 0 { g.b.output("out$i", g.wires[i]) }
+    }
+    g.b.finish()
+}
+
+/// Often one of the widths where mistakes hide.
+priv fn any_width(mut g: Growth) -> nomi.Width {
+    let common = [1u64, 1, 2, 8, 32, 63, 64]
+    let n = g.rng.below(14)
+    let w = if n < 7 { common[n] } else { 1 + g.rng.below(64) }
+    nomi.Width(w.to_u8())
+}
+
+/// Some signal, or now and then a constant, cut or widened to `w`.
+priv fn pick(mut g: Growth, w: nomi.Width) -> nomi.Wire {
+    if g.rng.below(10) == 0 {
+        let value = g.rng.next() >> g.rng.below(64)
+        return g.b.lit(value, w)
+    }
+    let x = g.wires[g.rng.below(g.wires.len())]
+    if x.width == w { return x }
+    if x.width > w {
+        let lo = g.rng.below((x.width - w).to_u64() + 1).to_u8()
+        return g.b.slice(x, lo + w - 1, lo)
+    }
+    if g.rng.below(2) == 0 { g.b.zext(x, w) } else { g.b.sext(x, w) }
+}
+
+priv fn any_operator(mut g: Growth, mems: Vec<(nomi.MemId, nomi.Width, u64)>) -> nomi.Wire {
+    let w = any_width(mut g)
+    let x = pick(mut g, w)
+    let kind = g.rng.below(24)
+    if kind < 3 {
+        let i = g.rng.below(mems.len())
+        let addr = pick(mut g, nomi.addr_width(mems[i].2))
+        return g.b.read(mems[i].0, addr)
+    }
+    if kind < 6 {
+        // Small amounts are useful too, so half the time the amount is narrow.
+        let aw = if g.rng.below(2) == 0 { nomi.Width(1 + g.rng.below(7).to_u8()) } else { any_width(mut g) }
+        let amount = pick(mut g, aw)
+        return match kind {
+            3 => g.b.shl(x, amount)
+            4 => g.b.shru(x, amount)
+            _ => g.b.shrs(x, amount)
+        }
+    }
+    if kind == 6 && w <= 32 { return g.b.concat(x, x) }
+    if kind == 7 && w < 64 {
+        let rest = nomi.Width(64 - w)
+        let y = pick(mut g, rest)
+        return g.b.concat(x, y)
+    }
+    let y = pick(mut g, w)
+    match kind {
+        6 | 8 => g.b.not(x)
+        7 | 9 => g.b.neg(x)
+        10 => g.b.all(x)
+        11 => g.b.any(x)
+        12 => g.b.parity(x)
+        13 => g.b.and(x, y)
+        14 => g.b.or(x, y)
+        15 => g.b.xor(x, y)
+        16 => g.b.add(x, y)
+        17 => g.b.sub(x, y)
+        18 => g.b.mul(x, y)
+        19 => if g.rng.below(2) == 0 { g.b.eq(x, y) } else { g.b.ne(x, y) }
+        20 => if g.rng.below(2) == 0 { g.b.ltu(x, y) } else { g.b.geu(x, y) }
+        21 | 22 => if g.rng.below(2) == 0 { g.b.lts(x, y) } else { g.b.ges(x, y) }
+        _ => {
+            let sel = pick(mut g, 1)
+            g.b.mux(sel, x, y)
+        }
+    }
+}
