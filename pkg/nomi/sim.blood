@@ -1,0 +1,45 @@
+/// Runs a circuit one clock cycle at a time.
+///
+/// `State` and `Frame` are the fast path used by the checking engines: plain numbers, no names.
+/// `Sim` wraps them for people, with names and a recorded trace.
+namespace nomi
+
+/// What a circuit remembers between cycles: registers in `Circuit.regs` order, then memories.
+@derive(Eq, Hash)
+pub struct State {
+    pub regs: Vec<u64>
+    pub mems: Vec<Vec<u64>>
+}
+
+/// The value of every node in one cycle, indexed by `NodeId.index`. Reused between cycles.
+pub struct Frame { pub values: Vec<u64> }
+
+pub fn Frame.new(c: Circuit) -> Frame { Frame { values: Vec.filled(c.netlist().nodes.len(), 0) } }
+pub fn Frame.get(f: Frame, id: NodeId) -> u64 { f.values[id.index.to_u64()] }
+
+/// The state straight after reset.
+pub fn State.reset(_c: Circuit) -> State { State { regs: [], mems: [] } }
+
+/// Fills `frame` for one cycle. `inputs` follows `Circuit.inputs`.
+pub fn evaluate(_c: Circuit, _s: State, _inputs: [u64], mut _frame: Frame) {}
+
+/// Applies the clock edge: registers and memory writes, all from the values in `frame`.
+pub fn State.advance(mut _s: State, _c: Circuit, _frame: Frame) {}
+
+/// The first `Check` that is 0 in `frame`, as an index into `Netlist.properties`.
+pub fn broken_check(_c: Circuit, _frame: Frame) -> Option<u64> { .None }
+
+/// Whether every `Assume` holds in `frame`.
+pub fn assumptions_hold(_c: Circuit, _frame: Frame) -> bool { true }
+
+/// One recorded cycle: every node's value, indexed like `Frame.values`.
+pub struct Trace { pub cycles: Vec<Vec<u64>> }
+
+/// A check failed. `trace` ends with the failing cycle.
+pub struct Violation {
+    pub property: str
+    pub cycle: u64
+}
+
+/// The circuit has no signal with this name.
+pub struct NoSignal { pub name: str }

@@ -1,0 +1,49 @@
+/// Everything that can be wrong with a netlist, as data an agent can act on.
+namespace nomi
+
+/// A stable reason. Its `text()` appears in JSON and never changes meaning.
+@derive(Copy, Eq, Show)
+pub enum FaultCode {
+    WidthMismatch
+    SelectNotOneBit
+    SliceOutOfRange
+    TooWide
+    NotWider
+    BadConstant
+    BadDepth
+    BadAddressWidth
+    UnknownNode
+    UnknownMemory
+    DuplicateName
+    CombLoop
+}
+
+pub fn FaultCode.text(c: FaultCode) -> str {
+    match c {
+        .WidthMismatch => "width_mismatch"
+        .SelectNotOneBit => "select_not_one_bit"
+        .SliceOutOfRange => "slice_out_of_range"
+        .TooWide => "too_wide"
+        .NotWider => "not_wider"
+        .BadConstant => "bad_constant"
+        .BadDepth => "bad_depth"
+        .BadAddressWidth => "bad_address_width"
+        .UnknownNode => "unknown_node"
+        .UnknownMemory => "unknown_memory"
+        .DuplicateName => "duplicate_name"
+        .CombLoop => "comb_loop"
+    }
+}
+
+/// One mistake. `at` is the signal, memory, output or property to look at.
+pub struct Fault {
+    pub code: FaultCode
+    pub at: str
+    pub expected: u64 = 0
+    pub actual: u64 = 0
+    /// For `CombLoop`: the names around the loop, each one read by the next.
+    pub path: Vec<str> = []
+}
+
+/// Every mistake found in one pass.
+pub struct Faults { pub list: Vec<Fault> }

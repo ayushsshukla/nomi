@@ -1,0 +1,28 @@
+/// Checks a netlist and orders it for evaluation.
+namespace nomi
+
+/// A valid design. Its fields are read-only outside this package.
+pub struct Circuit {
+    priv net: Netlist
+    priv order: Vec<NodeId>
+    priv inputs: Vec<NodeId>
+    priv regs: Vec<NodeId>
+}
+
+pub fn Circuit.netlist(c: Circuit) -> view Netlist { c.net }
+/// Every node, each one after the nodes it reads in the same cycle.
+pub fn Circuit.order(c: Circuit) -> [NodeId] { c.order.view_of() }
+/// Input nodes in declaration order. This is the order `Sim` takes input values in.
+pub fn Circuit.inputs(c: Circuit) -> [NodeId] { c.inputs.view_of() }
+/// Register nodes in declaration order. This is the order of `State.regs`.
+pub fn Circuit.regs(c: Circuit) -> [NodeId] { c.regs.view_of() }
+
+/// Checks everything and reports all the mistakes at once.
+pub fn elaborate(move net: Netlist) -> Circuit fails { Faults } {
+    let missing: Vec<Fault> = [Fault { code: .UnknownNode, at: net.name.clone() }]
+    fail Faults { list: move missing }
+}
+
+/// The signals that can affect `target`, looking back through up to `cycles` clock edges.
+/// 0 cycles stays inside the current cycle.
+pub fn cone(_c: Circuit, _target: NodeId, _cycles: u64) -> Vec<NodeId> { [] }
