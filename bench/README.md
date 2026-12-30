@@ -34,7 +34,7 @@ The first table is 44,129 clock cycles of simulation. For runs of many millions 
 ## What is measured
 
 - **Same core.** `translate.py` turns nomi's netlist into Verilog, PyRTL and Amaranth, signal by signal. This is not how a person would write the core in those languages.
-- **Same work.** Every testbench has 128 KiB of memory that answers at once. It runs the same programs and compares every bus write with the recording made from PicoRV32. A wrong write or a wrong number of cycles stops the benchmark. PyRTL's cycle count is not compared, because its testbench counts slightly differently.
+- **Same work.** Every testbench has 128 KiB of memory that answers at once. It runs the same programs and compares every bus write with the recording made from PicoRV32. A wrong write or a wrong number of cycles stops the benchmark.
 - **Circuit patched** starts from the core as a circuit file, which is the form agents edit. A built nomi program loads it, checks it and runs the tests. The Verilog tools start from a changed Verilog file in the same way.
 - **Blood source** starts from a changed line in the core's Blood code, and includes compiling and linking.
 - **Simulation** leaves out starting up, by timing a short and a long run. The programs are the 5 C programs, repeated.

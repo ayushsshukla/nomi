@@ -172,9 +172,9 @@ def main():
         for _ in range(runs if name != "Amaranth" else 3):
             # Two lengths, so that starting up does not count.
             short, text = timed(lambda: job(long, few))
-            answer(text, few * long_writes, few * long_cycles if name != "PyRTL" else None)
+            answer(text, few * long_writes, few * long_cycles)
             total, text = timed(lambda: job(long, many))
-            answer(text, many * long_writes, many * long_cycles if name != "PyRTL" else None)
+            answer(text, many * long_writes, many * long_cycles)
             rates.append((many - few) * long_cycles / (total - short))
         speed[name] = rates
         print("cycles a second:", name, [round(r) for r in rates], file=sys.stderr)
