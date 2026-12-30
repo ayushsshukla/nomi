@@ -1,0 +1,171 @@
+/// The commands that ask the checking engines, and `emit`.
+namespace nomi_cli
+
+/// The most rows of a waveform.
+priv const ROWS: u64 = 8
+
+priv fn choices_of(list: Vec<str>) -> Vec<nomi.agent.ChoiceList> fails { nomi.agent.Refused } {
+    let out: Vec<nomi.agent.ChoiceList> = []
+    for text in list {
+        out.push(parse_choice(text) catch { BadStep { .. } => fail nomi.agent.bad_request(text, "A choice looks like din=0,1.") })
+    }
+    out
+}
+
+priv fn engine_of(e: EngineArg) -> nomi.agent.EngineChoice {
+    match e {
+        .Auto => .Auto
+        .Prove => .Prove
+        .Fuzz => .Fuzz
+    }
+}
+
+/// 0 for a proof, 1 for a violation or a cover that is out of reach, and 3 without an answer.
+priv fn exit_code(f: nomi.agent.Findings, accept: Option<Accept>) -> u8 {
+    for c in f.covers {
+        if c.verdict is .Unreachable { return EXIT_VIOLATED }
+    }
+    match f.verdict {
+        .Proved => EXIT_OK
+        .Violated => EXIT_VIOLATED
+        .Sampled if accept is .Some(.Sampled) => EXIT_OK
+        .Bounded if accept is .Some(.Bounded) => EXIT_OK
+        _ => EXIT_INCONCLUSIVE
+    }
+}
+
+/// The inputs and the signals behind the failure, at most `ROWS` of them.
+priv fn rows_for(inputs: Vec<str>, reads: nomi.agent.Values) -> Vec<str> {
+    let behind: Vec<str> = []
+    for (name, _) in reads.list {
+        if !inputs.contains(name) && behind.len() < ROWS { behind.push(name.clone()) }
+    }
+    // Inputs get what is left, but at least half when there are that many.
+    let room = std.num.max(ROWS - behind.len(), ROWS / 2)
+    let out: Vec<str> = []
+    for name in inputs {
+        if out.len() < room { out.push(name.clone()) }
+    }
+    for name in behind {
+        if out.len() < ROWS { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Draws the end of a run. `.None` when it is too long to record: a picture is only an extra.
+priv fn wave_of(s: nomi.agent.Session, id: str, steps: Vec<nomi.agent.Step>, signals: Vec<str>, last: u64, ascii: bool) -> Option<str> {
+    let r = nomi.agent.EmitRequest { id: id.clone(), format: .Wave, steps: steps.clone(), signals: signals.clone(), last, ascii }
+    try { .Some(s.emit(r)?.text) } catch { nomi.agent.Refused { .. } => .None }
+}
+
+priv fn input_names(s: nomi.agent.Session, id: str) -> Vec<str> fails { nomi.agent.Refused } {
+    let names: Vec<str> = []
+    for x in s.doc(id)?.signals {
+        if x.op is .Input { names.push(x.name.clone()) }
+    }
+    names
+}
+
+/// The steps as a `sim` command. A very long one gives way to the token of the random run.
+priv fn replay_line(sim: str, again: str, f: nomi.agent.Findings) -> Option<str> {
+    let .Some(v) = f.violation else { return .None }
+    let steps = steps_text(v.steps)
+    if steps is .Some(t) && (t.len() <= 300 || f.token is .None) { return .Some("nomi sim $sim $t") }
+    if f.token is .Some(token) { .Some("$again --replay $token") } else { .None }
+}
+
+/// The choices of a command, which a token needs again.
+priv fn choice_flags(list: Vec<str>) -> str {
+    let out = ""
+    for c in list { out.push(" --choice ${quoted(c)}") }
+    out
+}
+
+priv fn check(a: CheckArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let options = nomi.agent.Search {
+        engine: engine_of(a.engine), max_states: a.max_states, max_depth: a.max_depth, max_input_bits: a.max_input_bits,
+        choices: choices_of(a.choice)?, seed: a.seed, runs: a.runs, cycles: a.cycles, replay: a.replay.clone(),
+    }
+    let o = open(a.file)?
+    let r = o.session.check(nomi.agent.CheckRequest { id: ID, options: move options })?
+    let code = exit_code(r.found, a.accept)
+    if a.json { return Outcome { text: "${std.json.encode(r)}\n", code } }
+    let e = Evidence { wave: .None, replay: .None }
+    if r.found.violation is .Some(v) {
+        e.wave = wave_of(o.session, ID, v.steps, rows_for(input_names(o.session, ID)?, v.reads), 16, a.ascii)
+        let file = quoted_file(a.file)
+        e.replay = replay_line(file, "nomi check $file${choice_flags(a.choice)}", r.found)
+    }
+    Outcome { text: "${check_text(s, o.name, r, e)}\n", code }
+}
+
+/// A file name for a command line. `-` stays as it is.
+priv fn quoted_file(file: str) -> str { if file == "-" { file.clone() } else { quoted(file) } }
+
+priv fn equiv(a: EquivArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let options = nomi.agent.Search {
+        engine: engine_of(a.engine), max_states: a.max_states, max_depth: a.max_depth, max_input_bits: a.max_input_bits,
+        choices: choices_of(a.choice)?, seed: a.seed, runs: a.runs, cycles: a.cycles, replay: a.replay.clone(),
+    }
+    let o = open(a.reference)?
+    let other = read_doc(a.candidate)?
+    let name = other.name.clone()
+    let _ = o.session.load_doc("candidate", move other)?
+    let r = o.session.equiv(nomi.agent.EquivRequest { reference: ID, candidate: "candidate", options: move options })?
+    let code = exit_code(r.found, a.accept)
+    if a.json { return Outcome { text: "${std.json.encode(r)}\n", code } }
+    let e = Evidence { wave: .None, replay: .None }
+    if r.found.violation is .Some(v) {
+        let _ = o.session.load_joined("both", ID, "candidate")?
+        let rows = rows_for(input_names(o.session, "both")?, nomi.agent.Values { list: [] })
+        while rows.len() > ROWS - 2 { rows.truncate(ROWS - 2) }
+        rows.push("ref.${v.name}")
+        rows.push("new.${v.name}")
+        e.wave = wave_of(o.session, "both", v.steps, rows, 16, a.ascii)
+        e.replay = equiv_replay(o.session, a, r.found, v)
+    }
+    Outcome { text: "${equiv_text(s, o.name, name, r, e)}\n", code }
+}
+
+/// Running the candidate shows its wrong output, unless one of its own checks stops it earlier.
+priv fn equiv_replay(s: nomi.agent.Session, a: EquivArgs, f: nomi.agent.Findings, v: nomi.agent.Violation) -> Option<str> {
+    let again = "nomi equiv ${quoted_file(a.reference)} ${quoted_file(a.candidate)}${choice_flags(a.choice)}"
+    let run = nomi.agent.SimRequest { id: "candidate", steps: v.steps.clone(), watch: [v.name.clone()] }
+    let reaches = try { s.sim(run)?.at_cycle == v.cycle } catch { nomi.agent.Refused { .. } => false }
+    if reaches && !v.name.starts_with("-") {
+        if replay_line("${quoted_file(a.candidate)} --watch ${quoted(v.name)}", again, f) is .Some(t) { return .Some(t) }
+    }
+    if f.token is .Some(token) { .Some("$again --replay $token") } else { .None }
+}
+
+/// Finding a gap in the checks counts as a violation. Changes that were not tried or settled leave it open.
+priv fn mutate(a: MutateArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let options = nomi.agent.Search { choices: choices_of(a.choice)?, runs: a.runs, cycles: a.cycles }
+    let o = open(a.file)?
+    let r = o.session.mutate(nomi.agent.MutateRequest { id: ID, mutants: a.mutants, full: a.full, limit: a.limit, options: move options })?
+    let code = if r.missed > 0 || r.baseline is .Violated {
+        EXIT_VIOLATED
+    } else if r.tried == 0 || r.undecided > 0 || r.tried < r.possible {
+        EXIT_INCONCLUSIVE
+    } else {
+        EXIT_OK
+    }
+    Outcome { text: if a.json { "${std.json.encode(r)}\n" } else { "${mutate_text(s, o.name, r)}\n" }, code }
+}
+
+priv fn emit(a: EmitArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let format: nomi.agent.EmitFormat = if a.vcd { .Vcd } else if a.hex { .Hex } else { .Verilog }
+    if !a.vcd && !a.steps.is_empty() { fail nomi.agent.bad_request(a.steps[0], "Only --vcd takes inputs.") }
+    if !a.hex && a.memory is .Some(m) { fail nomi.agent.bad_request(m, "Only --hex takes a memory.") }
+    let steps = parse_steps(a.steps)?
+    let o = open(a.file)?
+    let r = o.session.emit(nomi.agent.EmitRequest { id: ID, format, steps: move steps, memory: a.memory.clone() })?
+    let text = if a.json { "${std.json.encode(r)}\n" } else { r.text.clone() }
+    let .Some(path) = a.output else { return Outcome { text, code: EXIT_OK } }
+    let written = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written { fail nomi.agent.bad_request(path, "This file cannot be written.") }
+    Outcome { text: "  ${s.paint(.Dim, "Wrote")} ${clean(path)}\n", code: EXIT_OK }
+}

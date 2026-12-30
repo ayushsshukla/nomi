@@ -35,7 +35,7 @@ pub fn clean(text: str) -> str {
 
 /// What a status line says.
 @derive(Copy, Eq)
-pub enum Mark { Good, Bad, Partial, Unknown }
+pub enum Mark { Good, Bad, Partial, Unknown, Plain }
 
 /// A line such as `  ✓ proved    name  detail`.
 pub fn Style.status(s: Style, mark: Mark, word: str, name: str, detail: str) -> str {
@@ -44,10 +44,12 @@ pub fn Style.status(s: Style, mark: Mark, word: str, name: str, detail: str) -> 
         .Bad => ("✗", "x", Ink.Red)
         .Partial => ("~", "~", Ink.Yellow)
         .Unknown => ("?", "?", Ink.Yellow)
+        .Plain => (" ", " ", Ink.Dim)
     }
     let head = "${if s.ascii { plain } else { sign }} "
     std.text.push_pad_end(mut head, word, 9, std.text.Char(32))
-    let line = "  ${s.paint(ink, head)} ${clean(name)}"
+    let shown = clean(name)
+    let line = "  ${s.paint(ink, head)} ${if detail.is_empty() { shown.trim() } else { shown }}"
     if !detail.is_empty() { line.push("  ${s.paint(.Dim, detail)}") }
     line.push("\n")
     line

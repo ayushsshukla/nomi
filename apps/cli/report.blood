@@ -58,7 +58,9 @@ priv fn op_text(op: nomi.json.OpName) -> str { std.json.encode(op).replace("\"",
 
 pub fn show_text(s: Style, name: str, r: nomi.agent.ShowReply) -> str {
     if r.signal is .Some(x) { return one_signal(s, x, r) }
+    let memory_only = r.inputs.is_empty() && r.outputs.is_empty() && r.memories.len() == 1 && !r.used_by.is_empty()
     let facts: Vec<str> = [count(r.inputs.len(), "input"), count(r.outputs.len(), "output"), count(r.registers.len(), "register")]
+    if memory_only { facts = [] }
     if !r.memories.is_empty() { facts.push(count(r.memories.len(), "memory")) }
     facts.push("rev ${r.rev}")
     facts.push("spec ${r.spec}")
@@ -71,7 +73,11 @@ pub fn show_text(s: Style, name: str, r: nomi.agent.ShowReply) -> str {
         rows.push(("out", o.name.clone(), "${o.width}", from))
     }
     for x in r.registers { rows.push(("reg", x.name.clone(), "${x.width}", "reset ${nomi.json.digits(x.reset.value)}")) }
-    for m in r.memories { rows.push(("mem", m.name.clone(), "${m.width}", "${nomi.json.digits(m.depth.value)} words")) }
+    for m in r.memories {
+        let written = "${nomi.json.digits(m.depth.value)} words"
+        if m.write is .Some(p) { written.push(", ${p.data} written at ${p.addr} when ${p.en}") }
+        rows.push(("mem", m.name.clone(), "${m.width}", written))
+    }
     for p in r.properties {
         let kind = match p.kind {
             .Check => "check"
@@ -88,17 +94,21 @@ pub fn show_text(s: Style, name: str, r: nomi.agent.ShowReply) -> str {
         if !rest.is_empty() { out.push("${pad("", 2 - width.len())}  ${s.paint(.Dim, rest)}") }
         out.push("\n")
     }
+    if !r.used_by.is_empty() { out.push(used_by_text(s, r.used_by)) }
     if r.more is .Some(n) { out.push("  ${s.paint(.Dim, "and $n more, see --limit")}\n") }
+    out
+}
+
+priv fn used_by_text(s: Style, list: Vec<nomi.agent.Use>) -> str {
+    let out = "\n  ${s.paint(.Dim, "Read by")}\n"
+    for u in list { out.push("    ${clean(u.name)}  ${s.paint(.Dim, u.field)}\n") }
     out
 }
 
 priv fn one_signal(s: Style, x: nomi.json.Signal, r: nomi.agent.ShowReply) -> str {
     let out = title(s, x.name, [count(x.width, "bit"), "rev ${r.rev}"])
     out.push("\n  ${op_text(x.op)}${signal_text(x)}\n")
-    if !r.used_by.is_empty() {
-        out.push("\n  ${s.paint(.Dim, "Read by")}\n")
-        for u in r.used_by { out.push("    ${clean(u.name)}  ${s.paint(.Dim, u.field)}\n") }
-    }
+    if !r.used_by.is_empty() { out.push(used_by_text(s, r.used_by)) }
     if !r.cone.is_empty() {
         out.push("\n  ${s.paint(.Dim, "Affected by")}\n")
         for name in r.cone { out.push("    ${clean(name)}\n") }
@@ -107,17 +117,12 @@ priv fn one_signal(s: Style, x: nomi.json.Signal, r: nomi.agent.ShowReply) -> st
     out
 }
 
-pub fn sim_text(s: Style, name: str, r: nomi.agent.SimReply) -> str {
+/// `wave` is the drawing, unless the run was too long. `hidden` signals are not in it.
+pub fn sim_text(s: Style, name: str, r: nomi.agent.SimReply, wave: Option<str>, hidden: u64) -> str {
     let out = title(s, name, [count(r.at_cycle + 1, "cycle"), "rev ${r.rev}"])
     out.push("\n")
-    let w = "${r.at_cycle}".len()
-    for c in r.changes {
-        let sets = std.text.join(["${clean(v.0)}=${nomi.json.digits(v.1.value)}" for v in c.set.list], "  ")
-        let at = ""
-        std.text.push_pad_start(mut at, "${c.cycle}", w, std.text.Char(32))
-        out.push("  ${s.paint(.Dim, at)}  $sets\n")
-    }
-    if r.more is .Some(n) { out.push("  ${s.paint(.Dim, "and ${count(n, "cycle")} more, see --limit")}\n") }
+    if wave is .Some(w) { out.push(indented(w)) } else { out.push("  ${values_text(r.end)}\n") }
+    if hidden > 0 { out.push("  ${s.paint(.Dim, "and ${count(hidden, "signal")} more, see --watch")}\n") }
     out.push("\n")
     let property = r.property.clone() ?? ""
     out.push(match r.stop {

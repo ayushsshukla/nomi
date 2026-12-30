@@ -27,6 +27,11 @@ test "exit codes tell a broken check, a mistake and a missing answer apart" {
         ("show c.json", 0), ("sim c.json en=1:5", 0), ("sim c.json en=1:20", 1), ("sim - en=1:20 --json", 1),
         ("sim c.json en=1:200000", 1), ("sim c.json en=0:200000", 3),
         ("sim c.json en=2", 2), ("sim c.json en", 2), ("show none.json", 2), ("show c.json nothing", 2), ("sim", 2), ("nothing", 2),
+        ("check c.json", 1), ("check c.json --max-depth 5", 1), ("check c.json --engine prove --max-depth 5", 3), ("check c.json --engine prove --max-depth 5 --accept bounded", 0),
+        ("check c.json --engine fuzz --cycles 5", 3), ("check c.json --engine fuzz --cycles 5 --accept sampled", 0),
+        ("check c.json --choice en=0", 3), ("check c.json --choice en", 2), ("check c.json --choice no=1", 2), ("check c.json --replay x", 2),
+        ("equiv c.json c.json", 0), ("equiv c.json none.json", 2), ("mutate c.json", 1),
+        ("emit c.json", 0), ("emit c.json --vcd en=1:3", 0), ("emit c.json en=1", 2), ("emit c.json --hex", 2), ("emit c.json --vcd --hex", 2),
         ("guide", 0), ("--help", 0), ("sim --help", 0),
     ]
     for (line, want) in cases {
@@ -58,7 +63,7 @@ test "--json prints one line with the operation's own answer, also for a refusal
 
 test "a violation reads well" {
     let (_, text) = try_run(["sim", "c.json", "en=1:20", "--ascii", "--watch", "q"], DECADE, false, false)?
-    assert text.contains("  10  q=10\n") && text.contains("  x violated  below_ten  in cycle 10\n")
+    assert text.contains("  q       0   1   2   3   4   5   6   7   8   9   10\n") && text.contains("  x violated  below_ten  in cycle 10\n")
     for c in text.chars() {
         let u: u32 = c
         assert u < 128
@@ -79,4 +84,55 @@ test "steps read as assignments and a cycle count" {
 
 test "the printed guide is docs/guide.md" {
     provide { std.sys.Host } { assert std.sys.Fs.read_text("docs/guide.md")? == nomi.agent.GUIDE }
+}
+
+priv fn fifo_text(net: nomi.Netlist) -> str { nomi.json.encode_lines(net) }
+
+test "check shows one line per check, and its replay command shows the violation again" {
+    let text = fifo_text(nomi.circuits.broken_fifo_with_order_check(1, 2, .WriteEnableDropped))
+    for engine in ["prove", "fuzz"] {
+        let (code, shown) = try_run(["check", "c.json", "--engine", engine.clone()], text, false, false)?
+        assert code == 1
+        assert shown.contains("  ✗ violated  order_kept              in cycle 3\n")
+        assert !shown.contains("proved")
+        let command = shown.split("  Replay   nomi ")[1].lines()[0].clone()
+        let (again, run) = try_run(command.split(" "), text, false, false)?
+        assert again == 1 && run.contains("  ✗ violated  order_kept  in cycle 3\n")
+    }
+}
+
+test "a proof lists every check as proved and every cover as reached" {
+    let (code, shown) = try_run(["check", "c.json", "--ascii"], fifo_text(nomi.circuits.sync_fifo_with_order_check(1, 2)), false, false)?
+    assert code == 0 && shown.split("  + proved    ").len() == 5 && shown.split("  + reached   ").len() == 5
+    assert shown.contains("Proved 4 checks over every reachable state: 144 states")
+}
+
+test "a cover that is out of reach fails the command" {
+    let b = nomi.Builder.new("idle")
+    let x = b.input("x", 1)
+    let no = b.not(x)
+    let never = b.and(x, no)
+    let always = b.or(x, no)
+    b.output("y", x)
+    b.check("fine", always)
+    b.cover("both", never)
+    let (code, shown) = try_run(["check", "c.json"], fifo_text(b.finish()), false, false)?
+    assert code == 1 && shown.contains("✓ proved    fine") && shown.contains("✗ never     both  proved to be out of reach")
+}
+
+test "emit writes a file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.write_text("c.json", DECADE)?
+        assert run(["emit", "c.json", "-o", "c.v"]) == 0
+        assert std.sys.Fs.read_text("c.v")?.contains("module decade")
+        assert std.sys.Stdio.Capture.stdout_text()? == "  Wrote c.v\n"
+    }
+}
+
+test "words for a shell are quoted only when they need it" {
+    assert quoted("a/b_1.json") == "a/b_1.json" && quoted("my file") == "'my file'" && quoted("it's") == "'it'\\''s'" && quoted("$(x)") == "'$(x)'"
+    let odd: Vec<nomi.agent.Step> = [parse_step("a=1:2")?]
+    assert steps_text(odd) == .Some("a=1:2")
+    odd[0].set.list[0].0 = "a:b"
+    assert steps_text(odd) is .None
 }

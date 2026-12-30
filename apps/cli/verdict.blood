@@ -1,0 +1,140 @@
+/// Turns verdicts into text for people, saying no more than the engines found out.
+namespace nomi_cli
+
+/// What goes under a violation besides the verdict lines.
+pub struct Evidence {
+    /// The waveform, when it could be drawn.
+    pub wave: Option<str>
+    /// A command that shows the violation again.
+    pub replay: Option<str>
+}
+
+priv fn mark_of(v: nomi.agent.Verdict) -> (Mark, str) {
+    match v {
+        .Proved => (.Good, "proved")
+        .Violated => (.Bad, "violated")
+        .Bounded => (.Partial, "bounded")
+        .Sampled => (.Partial, "sampled")
+        .Unknown => (.Unknown, "unknown")
+    }
+}
+
+/// What is known about one check, next to its verdict.
+priv fn check_detail(f: nomi.agent.Findings, r: nomi.agent.CheckResult) -> str {
+    let narrowed = if f.reason == .Some("inputs_restricted") { " with the listed input values" } else { "" }
+    match r.verdict {
+        .Proved => ""
+        .Violated => "in cycle ${cycle_of(f)}"
+        .Bounded => "held in every run of ${count(r.held_cycles ?? 0, "cycle")}$narrowed"
+        .Sampled => "held in ${count(f.runs ?? 0, "random run")}"
+        .Unknown => {
+            if r.held_cycles is .Some(n) { return "held in every run of ${count(n, "cycle")}, then the search stopped" }
+            if f.violation is .Some(_) { "the search stopped at the violation" } else { "" }
+        }
+    }
+}
+
+priv fn cycle_of(f: nomi.agent.Findings) -> u64 {
+    if f.violation is .Some(v) { v.cycle } else { 0 }
+}
+
+/// One line per check and per cover.
+priv fn result_lines(s: Style, f: nomi.agent.Findings) -> str {
+    let names: Vec<str> = [c.name.clone() for c in f.checks]
+    for c in f.covers { names.push(c.name.clone()) }
+    let w = widest(names)
+    let out = ""
+    for c in f.checks {
+        let (mark, word) = mark_of(c.verdict)
+        out.push(s.status(mark, word, pad(c.name, w), check_detail(f, c)))
+    }
+    for c in f.covers {
+        let (mark, word, detail): (Mark, str, str) = match c.verdict {
+            .Reached => (.Good, "reached", "in cycle ${c.cycle ?? 0}")
+            .Unreachable => (.Bad, "never", "proved to be out of reach")
+            .NotReached => (.Unknown, "not seen", "not everything was tried")
+        }
+        out.push(s.status(mark, word, pad(c.name, w), detail))
+    }
+    out
+}
+
+/// A dim label in a column of its own, then the text.
+priv fn labelled(s: Style, label: str, text: str) -> str { "  ${s.paint(.Dim, pad(label, 8))} ${clean(text)}\n" }
+
+priv fn values_text(v: nomi.agent.Values) -> str {
+    std.text.join(["${x.0}=${nomi.json.digits(x.1.value)}" for x in v.list], "  ")
+}
+
+/// Everything under the title: results, the summary, and the evidence for a violation.
+priv fn findings_text(s: Style, f: nomi.agent.Findings, e: Evidence, expected: str) -> str {
+    let out = "\n${result_lines(s, f)}\n  ${clean(f.message)}\n"
+    if f.verdict is .Sampled && f.reason == .Some("inputs_too_wide") {
+        out.push("  The inputs are too wide to try them all, so this is not a proof. See --choice and --max-input-bits.\n")
+    }
+    let .Some(v) = f.violation else { return out }
+    if e.wave is .Some(w) { out.push("\n${indented(w)}") }
+    out.push("\n$expected")
+    if !v.reads.list.is_empty() { out.push(labelled(s, "Reads", values_text(v.reads))) }
+    if !v.look_at.is_empty() {
+        let more = if v.more is .Some(n) { ", and $n more" } else { "" }
+        out.push(labelled(s, "Look at", "${std.text.join(v.look_at, ", ")}$more"))
+    }
+    if e.replay is .Some(line) { out.push(labelled(s, "Replay", line)) }
+    out
+}
+
+/// A drawing two spaces to the right.
+priv fn indented(text: str) -> str {
+    let out = ""
+    for line in text.lines() { out.push("  ${clean(line)}\n") }
+    out
+}
+
+pub fn check_text(s: Style, name: str, r: nomi.agent.CheckReply, e: Evidence) -> str {
+    let facts: Vec<str> = [count(r.found.checks.len(), "check"), "rev ${r.rev}", "spec ${r.spec}"]
+    "${title(s, name, facts)}${findings_text(s, r.found, e, "")}"
+}
+
+pub fn equiv_text(s: Style, one: str, two: str, r: nomi.agent.EquivReply, e: Evidence) -> str {
+    let facts: Vec<str> = [count(r.found.checks.len(), "output"), "rev ${r.reference.rev} and ${r.candidate.rev}"]
+    let expected = ""
+    if r.difference is .Some(d) {
+        expected = labelled(s, "Expected", "${d.output}=${nomi.json.digits(d.expected.value)}")
+        expected.push(labelled(s, "Actual", "${d.output}=${nomi.json.digits(d.actual.value)}"))
+        if d.valid.len() == 2 {
+            expected.push(labelled(s, "Valid", "${d.valid[0]} in the reference, ${d.valid[1]} in the candidate"))
+        }
+    }
+    "${title(s, "$one = $two", facts)}${findings_text(s, r.found, e, expected)}"
+}
+
+/// A count of 0 gets no symbol.
+priv fn shown_when(n: u64, mark: Mark) -> Mark { if n > 0 { mark } else { .Plain } }
+
+pub fn mutate_text(s: Style, name: str, r: nomi.agent.MutateReply) -> str {
+    let out = title(s, name, ["${r.tried} of ${count(r.possible, "change")} tried", "rev ${r.rev}", "spec ${r.spec}"])
+    out.push("\n")
+    if r.tried > 0 {
+        out.push(s.status(shown_when(r.caught, .Good), "caught", pad("${r.caught}", 4), "a check noticed"))
+        out.push(s.status(shown_when(r.missed, .Bad), "missed", pad("${r.missed}", 4), "an output is wrong and no check noticed"))
+        out.push(s.status(shown_when(r.same, .Good), "same", pad("${r.same}", 4), "proved to make no difference"))
+        out.push(s.status(shown_when(r.undecided, .Unknown), "undecided", pad("${r.undecided}", 4), "not settled either way"))
+    } else {
+        out.push("  ${clean(r.message)}\n")
+    }
+    if !r.mutants.is_empty() { out.push("\n") }
+    for m in r.mutants {
+        match m.outcome {
+            .Caught => out.push(s.status(.Good, "caught", m.change, "by ${m.by ?? ""}"))
+            .Same => out.push(s.status(.Good, "same", m.change, ""))
+            .Undecided => out.push(s.status(.Unknown, "undecided", m.change, ""))
+            .Missed => {
+                out.push(s.status(.Bad, "missed", m.change, "${m.output ?? ""} is wrong in cycle ${m.cycle ?? 0}"))
+                if steps_text(m.steps) is .Some(t) { out.push("              ${s.paint(.Dim, "with inputs $t")}\n") }
+            }
+        }
+    }
+    if r.more is .Some(n) { out.push("  ${s.paint(.Dim, "and $n more, see --limit")}\n") }
+    out
+}

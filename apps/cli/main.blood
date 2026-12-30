@@ -19,12 +19,16 @@ pub fn help_text(s: Style) -> str {
     let rows: Vec<(str, str)> = [
         ("show FILE [SIGNAL]", "Ports, state and properties, or one signal"),
         ("sim FILE [STEP...]", "Run from reset, such as: nomi sim fifo.json push=1,d=7:3"),
+        ("check FILE", "Prove the checks, or test them when the circuit is too large"),
+        ("equiv GOOD OTHER", "Compare the outputs of two circuits"),
+        ("mutate FILE", "Break the design and see whether the checks notice"),
+        ("emit FILE", "Verilog, or --vcd STEP... or --hex. -o FILE writes a file"),
         ("mcp", "Serve these operations to an agent"),
         ("guide", "Print the guide for agents"),
     ]
     for (left, right) in rows { out.push("  ${pad(left, 20)} ${s.paint(.Dim, right)}\n") }
     out.push("\n  ${s.paint(.Dim, "A FILE is a circuit as JSON, or - for standard input. --json prints JSON.")}\n")
-    out.push("  ${s.paint(.Dim, "Exit codes: 0 fine, 1 a check is broken, 2 invalid, 3 no answer.")}\n")
+    out.push("  ${s.paint(.Dim, "Exit codes: 0 proved or done, 1 violated, 2 invalid, 3 no proof and no violation.")}\n")
     out.push("  ${s.paint(.Dim, "nomi COMMAND --help lists the options.")}\n\n")
     out
 }
@@ -41,13 +45,22 @@ priv struct Outcome { text: str, code: u8 }
 /// A circuit file loaded into a session of its own, under the id `circuit`.
 priv struct Opened { session: nomi.agent.Session, name: str }
 
+/// The most rows `sim` draws.
+priv const SIM_ROWS: u64 = 24
+
 priv const ID: str = "circuit"
 
-/// The circuit of one command never meets another one, so its table needs no secret key.
-priv fn open(file: str) -> Opened needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+priv fn read_doc(file: str) -> nomi.json.Doc needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
     let text = if file == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(file)? }
-    let doc = nomi.json.parse(text) catch { nomi.json.Mistakes { list } => fail nomi.agent.refused(list) }
-    let session = nomi.agent.Session.new(std.crypto.SipKey.from_bytes([0; 16]))
+    nomi.json.parse(text) catch { nomi.json.Mistakes { list } => fail nomi.agent.refused(list) }
+}
+
+/// The circuits of one command never meet others, so their table needs no secret key. A person can
+/// stop a command that takes too long, so proofs may be larger here than for an agent.
+priv fn open(file: str) -> Opened needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let doc = read_doc(file)?
+    let limits = nomi.agent.Limits { check_work: 200_000_000_000, states: 50_000_000, state_words: 134_217_728 }
+    let session = nomi.agent.Session.new(std.crypto.SipKey.from_bytes([0; 16]), limits)
     let name = doc.name.clone()
     let _ = session.load_doc(ID, move doc)?
     Opened { session: move session, name }
@@ -60,6 +73,10 @@ priv fn common(c: Command) -> Common {
     match c {
         .Show(a) => Common { file: a.file.clone(), json: a.json, ascii: a.ascii }
         .Sim(a) => Common { file: a.file.clone(), json: a.json, ascii: a.ascii }
+        .Check(a) => Common { file: a.file.clone(), json: a.json, ascii: a.ascii }
+        .Equiv(a) => Common { file: "${a.reference} or ${a.candidate}", json: a.json, ascii: a.ascii }
+        .Mutate(a) => Common { file: a.file.clone(), json: a.json, ascii: a.ascii }
+        .Emit(a) => Common { file: a.file.clone(), json: a.json, ascii: a.ascii }
         .Mcp | .Guide => Common { file: "", json: false, ascii: false }
     }
 }
@@ -82,20 +99,30 @@ priv fn show(a: ShowArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio
     Outcome { text: "$text\n${problems_text(s, status.problems, status.more)}\n", code: EXIT_INVALID }
 }
 
-priv fn sim(a: SimArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+priv fn parse_steps(list: Vec<str>) -> Vec<nomi.agent.Step> fails { nomi.agent.Refused } {
     let steps: Vec<nomi.agent.Step> = []
-    for text in a.steps {
+    for text in list {
         steps.push(parse_step(text) catch { BadStep { .. } => fail nomi.agent.bad_request(text, "A step looks like en=1,d=0x2a:5.") })
     }
     if steps.is_empty() { steps.push(nomi.agent.Step {}) }
+    steps
+}
+
+priv fn sim(a: SimArgs, s: Style) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, nomi.agent.Refused } {
+    let steps = parse_steps(a.steps)?
     let o = open(a.file)?
-    let r = o.session.sim(nomi.agent.SimRequest { id: ID, steps: move steps, watch: a.watch.clone(), full: a.full, limit: a.limit })?
+    let r = o.session.sim(nomi.agent.SimRequest { id: ID, steps: steps.clone(), watch: a.watch.clone(), full: a.full, limit: a.limit })?
     let code = match r.stop {
         .Done => EXIT_OK
         .CheckBroken => EXIT_VIOLATED
         .AssumeBroken | .OverLimit => EXIT_INCONCLUSIVE
     }
-    Outcome { text: if a.json { "${std.json.encode(r)}\n" } else { "${sim_text(s, o.name, r)}\n" }, code }
+    if a.json { return Outcome { text: "${std.json.encode(r)}\n", code } }
+    let names: Vec<str> = [x.0.clone() for x in r.end.list]
+    let hidden = names.len().saturating_sub(SIM_ROWS)
+    names.truncate(SIM_ROWS)
+    let wave = wave_of(o.session, ID, steps, names, a.last, a.ascii)
+    Outcome { text: "${sim_text(s, o.name, r, wave, hidden)}\n", code }
 }
 
 /// Runs the command line `args` and returns the exit code.
@@ -112,6 +139,10 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random
             match c {
                 .Show(a) => show(a, s)?
                 .Sim(a) => sim(a, s)?
+                .Check(a) => check(a, s)?
+                .Equiv(a) => equiv(a, s)?
+                .Mutate(a) => mutate(a, s)?
+                .Emit(a) => emit(a, s)?
                 .Mcp => {
                     nomi.mcp.serve_new()?
                     Outcome { text: "", code: EXIT_OK }

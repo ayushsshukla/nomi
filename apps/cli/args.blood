@@ -7,6 +7,14 @@ pub enum Command {
     Show(ShowArgs)
     @cli.Command(help: "Run a circuit from reset and list what changes")
     Sim(SimArgs)
+    @cli.Command(help: "Prove the checks of a circuit, or test them when it is too large")
+    Check(CheckArgs)
+    @cli.Command(help: "Compare the outputs of two circuits")
+    Equiv(EquivArgs)
+    @cli.Command(help: "Break the design in small ways and see whether the checks notice")
+    Mutate(MutateArgs)
+    @cli.Command(help: "Write Verilog, a VCD waveform or memory contents")
+    Emit(EmitArgs)
     @cli.Command(help: "Serve the operations to an agent over MCP")
     Mcp
     @cli.Command(help: "Print the guide for agents")
@@ -39,15 +47,130 @@ pub struct SimArgs {
     pub watch: Vec<str>
     @cli.Command(help: "List every signal")
     pub full: bool
-    @cli.Command(help: "The most cycles to list", default: "50")
+    @cli.Command(help: "With --json: the most cycles to list", default: "50")
     pub limit: u64
+    @cli.Command(help: "The most cycles to draw, counted from the end", default: "16")
+    pub last: u64
     @cli.Command(help: "Print the answer as JSON, the same as the MCP tool")
     pub json: bool
     @cli.Command(help: "Use only ASCII characters")
     pub ascii: bool
 }
 
-/// Text on the command line that is not a step.
+@derive(Copy, Eq, cli.Value)
+pub enum EngineArg { Auto, Prove, Fuzz }
+
+/// A verdict that is not a proof but good enough for the caller.
+@derive(Copy, Eq, cli.Value)
+pub enum Accept { Sampled, Bounded }
+
+@derive(cli.Command)
+pub struct CheckArgs {
+    @cli.Command(positional: true, help: "Circuit as JSON, or - for standard input")
+    pub file: str
+    @cli.Command(help: "Which engine to use", default: "auto")
+    pub engine: EngineArg
+    @cli.Command(help: "The most states a proof may keep", default: "1000000")
+    pub max_states: u64
+    @cli.Command(help: "The most clock edges after reset a proof looks at")
+    pub max_depth: Option<u64>
+    @cli.Command(help: "No proof when all inputs together have more bits, up to 16", default: "12")
+    pub max_input_bits: u64
+    @cli.Command(help: "The only values an input may take, such as din=0,1. May be repeated", value_name: "INPUT=VALUES")
+    pub choice: Vec<str>
+    @cli.Command(help: "Where random numbers start", default: "1")
+    pub seed: u64
+    @cli.Command(help: "Random runs from reset", default: "1000")
+    pub runs: u64
+    @cli.Command(help: "Cycles of each random run", default: "100")
+    pub cycles: u64
+    @cli.Command(help: "Repeat the random run of an earlier answer", value_name: "TOKEN")
+    pub replay: Option<str>
+    @cli.Command(help: "Exit with 0 for this verdict too")
+    pub accept: Option<Accept>
+    @cli.Command(help: "Print the answer as JSON, the same as the MCP tool")
+    pub json: bool
+    @cli.Command(help: "Use only ASCII characters")
+    pub ascii: bool
+}
+
+@derive(cli.Command)
+pub struct EquivArgs {
+    @cli.Command(positional: true, help: "The circuit that is right")
+    pub reference: str
+    @cli.Command(positional: true, help: "The circuit to compare with it")
+    pub candidate: str
+    @cli.Command(help: "Which engine to use", default: "auto")
+    pub engine: EngineArg
+    @cli.Command(help: "The most states a proof may keep", default: "1000000")
+    pub max_states: u64
+    @cli.Command(help: "The most clock edges after reset a proof looks at")
+    pub max_depth: Option<u64>
+    @cli.Command(help: "No proof when all inputs together have more bits, up to 16", default: "12")
+    pub max_input_bits: u64
+    @cli.Command(help: "The only values an input may take, such as din=0,1. May be repeated", value_name: "INPUT=VALUES")
+    pub choice: Vec<str>
+    @cli.Command(help: "Where random numbers start", default: "1")
+    pub seed: u64
+    @cli.Command(help: "Random runs from reset", default: "1000")
+    pub runs: u64
+    @cli.Command(help: "Cycles of each random run", default: "100")
+    pub cycles: u64
+    @cli.Command(help: "Repeat the random run of an earlier answer", value_name: "TOKEN")
+    pub replay: Option<str>
+    @cli.Command(help: "Exit with 0 for this verdict too")
+    pub accept: Option<Accept>
+    @cli.Command(help: "Print the answer as JSON, the same as the MCP tool")
+    pub json: bool
+    @cli.Command(help: "Use only ASCII characters")
+    pub ascii: bool
+}
+
+@derive(cli.Command)
+pub struct MutateArgs {
+    @cli.Command(positional: true, help: "Circuit as JSON, or - for standard input")
+    pub file: str
+    @cli.Command(help: "The most changes to try", default: "500")
+    pub mutants: u64
+    @cli.Command(help: "List every change, also those that were caught")
+    pub full: bool
+    @cli.Command(help: "The most changes to list", default: "20")
+    pub limit: u64
+    @cli.Command(help: "The only values an input may take, such as din=0,1. May be repeated", value_name: "INPUT=VALUES")
+    pub choice: Vec<str>
+    @cli.Command(help: "Random runs from reset, where a proof is not possible", default: "1000")
+    pub runs: u64
+    @cli.Command(help: "Cycles of each random run", default: "100")
+    pub cycles: u64
+    @cli.Command(help: "Print the answer as JSON, the same as the MCP tool")
+    pub json: bool
+    @cli.Command(help: "Use only ASCII characters")
+    pub ascii: bool
+}
+
+@derive(cli.Command)
+pub struct EmitArgs {
+    @cli.Command(positional: true, help: "Circuit as JSON, or - for standard input")
+    pub file: str
+    @cli.Command(positional: true, help: "For --vcd: inputs and cycles, such as en=1:5")
+    pub steps: Vec<str>
+    @cli.Command(help: "The circuit as a Verilog module. This is the default", conflicts: "vcd hex")
+    pub verilog: bool
+    @cli.Command(help: "A run as a VCD file", conflicts: "hex")
+    pub vcd: bool
+    @cli.Command(help: "The words of a memory after reset, for $$readmemh")
+    pub hex: bool
+    @cli.Command(help: "For --hex: which memory. Not needed when there is only one")
+    pub memory: Option<str>
+    @cli.Command(short: "o", help: "Write to this file instead of standard output", value_name: "FILE")
+    pub output: Option<str>
+    @cli.Command(help: "Print the answer as JSON, the same as the MCP tool")
+    pub json: bool
+    @cli.Command(help: "Use only ASCII characters")
+    pub ascii: bool
+}
+
+/// Text on the command line that is not a step or a choice.
 pub struct BadStep { pub text: str }
 
 /// Reads `en=1,d=0x2a:5`: values to set, then the number of cycles. Either part may be left out.
@@ -66,4 +189,43 @@ pub fn parse_step(text: str) -> nomi.agent.Step fails { BadStep } {
         step.set.list.push((p.before.clone(), nomi.json.Num { value: v }))
     }
     step
+}
+
+/// Reads `din=0,1`.
+pub fn parse_choice(text: str) -> nomi.agent.ChoiceList fails { BadStep } {
+    let .Some(p) = (try text.split_once("=")).ok() else { fail BadStep { text: text.clone() } }
+    let c = nomi.agent.ChoiceList { input: p.before.clone(), values: [] }
+    for one in p.after.split(",") {
+        let .Some(v) = nomi.json.parse_num(one) else { fail BadStep { text: text.clone() } }
+        c.values.push(nomi.json.Num { value: v })
+    }
+    c
+}
+
+/// Steps as they are typed: the opposite of `parse_step`. `.None` when a name cannot be written that way.
+pub fn steps_text(steps: Vec<nomi.agent.Step>) -> Option<str> {
+    let out: Vec<str> = []
+    for s in steps {
+        let sets: Vec<str> = []
+        for (name, v) in s.set.list {
+            for c in ["=", ",", ":"] {
+                if name.contains(c) { return .None }
+            }
+            sets.push("$name=${nomi.json.digits(v.value)}")
+        }
+        out.push(quoted("${std.text.join(sets, ",")}:${s.cycles}"))
+    }
+    .Some(std.text.join(out, " "))
+}
+
+/// `text` as one word for a shell.
+pub fn quoted(text: str) -> str {
+    let plain = !text.is_empty() && text.byte(0) != '-'
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        let mark = b == '_' || b == '-' || b == '.' || b == '/' || b == '=' || b == ',' || b == ':'
+        if !word && !mark { plain = false }
+    }
+    if plain { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
 }
