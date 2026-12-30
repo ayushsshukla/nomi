@@ -7,6 +7,8 @@ pub struct Circuit {
     priv order: Vec<NodeId>
     priv inputs: Vec<NodeId>
     priv regs: Vec<NodeId>
+    // The same design in the compact form `evaluate` and `State.advance` run.
+    priv plan: Plan
 }
 
 pub fn Circuit.netlist(c: Circuit) -> view Netlist { c.net }
@@ -41,7 +43,8 @@ pub fn elaborate(move net: Netlist) -> Circuit fails { Faults } {
         if net.nodes[i].op is .Input { inputs.push(id) }
         if net.nodes[i].op is .Reg { .. } { regs.push(id) }
     }
-    Circuit { net: move net, order: move order, inputs: move inputs, regs: move regs }
+    let plan = plan_of(net, order, inputs, regs)
+    Circuit { net: move net, order: move order, inputs: move inputs, regs: move regs, plan: move plan }
 }
 
 /// The width of `id` in bits. An unknown id is reported and gives 0, which `same_width` skips.

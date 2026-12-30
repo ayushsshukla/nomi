@@ -17,20 +17,310 @@ pub struct Frame { pub values: Vec<u64> }
 pub fn Frame.new(c: Circuit) -> Frame { Frame { values: Vec.filled(c.netlist().nodes.len(), 0) } }
 pub fn Frame.get(f: Frame, id: NodeId) -> u64 { f.values[id.index.to_u64()] }
 
+/// What one step of `Plan.steps` does with its operands `a`, `b` and `c`.
+@derive(Copy, Eq)
+priv enum StepKind {
+    /// `a`, cut to the width. Used by `Zext`.
+    Copy
+    Not
+    Neg
+    /// 1 when `a == mask`.
+    AllOnes
+    AnyOne
+    Parity
+    And
+    Or
+    Xor
+    Add
+    Sub
+    Mul
+    Eq
+    Ne
+    LtU
+    LtS
+    GeU
+    GeS
+    Shl
+    ShrU
+    ShrS
+    /// `a >> shift`, cut to the width.
+    Slice
+    /// `(a << shift) | b`.
+    Concat
+    /// `b` when `a` is 1, otherwise `c`.
+    Mux
+    Sext
+    /// Word `a` of memory `b`.
+    Read
+}
+
+/// One node to compute, with its widths already turned into a mask and a shift.
+/// For signed work `shift` is the gap between the operand's width and 64.
+@derive(Copy)
+priv struct Step {
+    mask: u64
+    to: u32
+    a: u32
+    b: u32
+    c: u32
+    shift: u8
+    kind: StepKind
+}
+
+@derive(Copy)
+priv struct Const { to: u32, value: u64 }
+
+@derive(Copy)
+priv struct Port { to: u32, mask: u64 }
+
+/// A register that has a next value: `slot` is its place in `State.regs`.
+@derive(Copy)
+priv struct Load { slot: u32, next: u32, en: Option<u32> }
+
+@derive(Copy)
+priv struct Store { mem: u32, en: u32, addr: u32, data: u32 }
+
+@derive(Copy)
+priv struct Watch { cond: u32, property: u64 }
+
+/// A circuit turned into short lists of numbers, so that running it needs no names or lookups.
+priv struct Plan {
+    ports: Vec<Port>
+    regs: Vec<u32>
+    consts: Vec<Const>
+    steps: Vec<Step>
+    loads: Vec<Load>
+    stores: Vec<Store>
+    checks: Vec<Watch>
+    assumes: Vec<Watch>
+}
+
+/// Needs a netlist that passed every check in `elaborate`.
+priv fn plan_of(net: Netlist, order: Vec<NodeId>, inputs: Vec<NodeId>, regs: Vec<NodeId>) -> Plan {
+    let p = Plan { ports: [], regs: [], consts: [], steps: [], loads: [], stores: [], checks: [], assumes: [] }
+    for id in inputs { p.ports.push(Port { to: id.index, mask: mask(net.node(id).width) }) }
+    for slot in 0..regs.len() {
+        p.regs.push(regs[slot].index)
+        if net.node(regs[slot]).op is .Reg { next: .Some(next), en, .. } {
+            let gate: Option<u32> = if en is .Some(e) { .Some(e.index) } else { .None }
+            p.loads.push(Load { slot: slot.to_u32(), next: next.index, en: gate })
+        }
+    }
+    for id in order {
+        if net.node(id).op is .Const { value } {
+            p.consts.push(Const { to: id.index, value })
+        } else if step_of(net, id) is .Some(s) {
+            p.steps.push(s)
+        }
+    }
+    for i in 0..net.mems.len() {
+        if net.mems[i].write is .Some(w) {
+            p.stores.push(Store { mem: i.to_u32(), en: w.en.index, addr: w.addr.index, data: w.data.index })
+        }
+    }
+    for i in 0..net.properties.len() {
+        let w = Watch { cond: net.properties[i].cond.index, property: i }
+        match net.properties[i].kind {
+            .Check => p.checks.push(w)
+            .Assume => p.assumes.push(w)
+            .Cover => {}
+        }
+    }
+    p
+}
+
+/// The step for one node, or `.None` for inputs, constants and registers.
+priv fn step_of(net: Netlist, id: NodeId) -> Option<Step> {
+    let n = net.node(id)
+    let s = Step { mask: mask(n.width), to: id.index, a: 0, b: 0, c: 0, shift: 0, kind: .Copy }
+    match n.op {
+        .Input | .Const { .. } | .Reg { .. } => return .None
+        .Read { mem, addr } => {
+            s.kind = .Read
+            s.a = addr.index
+            s.b = mem.index
+        }
+        .Unary { op, a } => {
+            s.a = a.index
+            s.mask = mask(net.node(a).width)
+            s.kind = match op {
+                .Not => .Not
+                .Neg => .Neg
+                .AndAll => .AllOnes
+                .OrAll => .AnyOne
+                .XorAll => .Parity
+            }
+        }
+        .Binary { op, a, b } => {
+            s.a = a.index
+            s.b = b.index
+            s.shift = gap_of(net, a)
+            s.kind = match op {
+                .And => .And
+                .Or => .Or
+                .Xor => .Xor
+                .Add => .Add
+                .Sub => .Sub
+                .Mul => .Mul
+                .Eq => .Eq
+                .Ne => .Ne
+                .LtU => .LtU
+                .LtS => .LtS
+                .GeU => .GeU
+                .GeS => .GeS
+                .Shl => .Shl
+                .ShrU => .ShrU
+                .ShrS => .ShrS
+            }
+        }
+        .Slice { a, lo, .. } => {
+            s.kind = .Slice
+            s.a = a.index
+            s.shift = lo
+        }
+        .Concat { hi, lo } => {
+            s.kind = .Concat
+            s.a = hi.index
+            s.b = lo.index
+            s.shift = 64 - gap_of(net, lo)
+        }
+        .Mux { sel, yes, no } => {
+            s.kind = .Mux
+            s.a = sel.index
+            s.b = yes.index
+            s.c = no.index
+        }
+        .Zext(a) => {
+            s.a = a.index
+        }
+        .Sext(a) => {
+            s.kind = .Sext
+            s.a = a.index
+            s.shift = gap_of(net, a)
+        }
+    }
+    .Some(s)
+}
+
+/// The unused bits above a node's value in a 64-bit word, 0 to 63.
+priv fn gap_of(net: Netlist, id: NodeId) -> u8 { 64 - net.node(id).width }
+
 /// The state straight after reset.
-pub fn State.reset(_c: Circuit) -> State { State { regs: [], mems: [] } }
+pub fn State.reset(c: Circuit) -> State {
+    let s = State { regs: [], mems: [] }
+    for id in c.regs() {
+        if c.netlist().node(id).op is .Reg { reset, .. } { s.regs.push(reset) }
+    }
+    for m in c.netlist().mems {
+        let words: Vec<u64> = Vec.filled(m.depth, 0)
+        for i in 0..m.init.len() { words[i] = m.init[i] }
+        s.mems.push(move words)
+    }
+    s
+}
+
+@inline
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Moves the sign bit to bit 63, so that signed values of any width compare in order.
+@inline
+@overflow(wrap)
+priv fn lifted(x: u64, gap: u8) -> i64 { (x << gap.to_u64()).to_i64() }
 
 /// Fills `frame` for one cycle. `inputs` follows `Circuit.inputs`.
-pub fn evaluate(_c: Circuit, _s: State, _inputs: [u64], mut _frame: Frame) {}
+/// Bits of an input above its width are ignored.
+@overflow(wrap)
+pub fn evaluate(c: Circuit, s: State, inputs: [u64], mut frame: Frame) {
+    for i in 0..c.plan.ports.len() {
+        let p = c.plan.ports[i]
+        frame.values[p.to.to_u64()] = inputs[i] & p.mask
+    }
+    for i in 0..c.plan.regs.len() { frame.values[c.plan.regs[i].to_u64()] = s.regs[i] }
+    for k in c.plan.consts { frame.values[k.to.to_u64()] = k.value }
+    run_steps(c.plan.steps, s.mems, mut frame.values)
+}
+
+/// Computes the nodes in order. `v` is the frame, which already holds inputs, registers and constants.
+@overflow(wrap)
+priv fn run_steps(steps: [Step], mems: [Vec<u64>], mut v: [u64]) {
+    for t in steps {
+        let a = v[t.a.to_u64()]
+        let x: u64 = match t.kind {
+            .Copy => a
+            .Not => ~a & t.mask
+            .Neg => (0 - a) & t.mask
+            .AllOnes => bit(a == t.mask)
+            .AnyOne => bit(a != 0)
+            .Parity => a.popcount() & 1
+            .And => a & v[t.b.to_u64()]
+            .Or => a | v[t.b.to_u64()]
+            .Xor => a ^ v[t.b.to_u64()]
+            .Add => (a + v[t.b.to_u64()]) & t.mask
+            .Sub => (a - v[t.b.to_u64()]) & t.mask
+            .Mul => (a * v[t.b.to_u64()]) & t.mask
+            .Eq => bit(a == v[t.b.to_u64()])
+            .Ne => bit(a != v[t.b.to_u64()])
+            .LtU => bit(a < v[t.b.to_u64()])
+            .LtS => bit(lifted(a, t.shift) < lifted(v[t.b.to_u64()], t.shift))
+            .GeU => bit(a >= v[t.b.to_u64()])
+            .GeS => bit(lifted(a, t.shift) >= lifted(v[t.b.to_u64()], t.shift))
+            .Shl => {
+                let by = v[t.b.to_u64()]
+                if by > 63 { 0 } else { (a << by) & t.mask }
+            }
+            .ShrU => {
+                let by = v[t.b.to_u64()]
+                if by > 63 { 0 } else { a >> by }
+            }
+            .ShrS => {
+                let by = v[t.b.to_u64()]
+                let wide = lifted(a, t.shift) >> t.shift.to_i64()
+                let far: u64 = if by > 63 { 63 } else { by }
+                (wide >> far.to_i64()).to_u64() & t.mask
+            }
+            .Slice => (a >> t.shift.to_u64()) & t.mask
+            // The high part has at least 1 bit, so the shift is at most 63.
+            .Concat => (a << t.shift.to_u64()) | v[t.b.to_u64()]
+            .Mux => if a != 0 { v[t.b.to_u64()] } else { v[t.c.to_u64()] }
+            .Sext => (lifted(a, t.shift) >> t.shift.to_i64()).to_u64() & t.mask
+            .Read => {
+                let m = t.b.to_u64()
+                if a < mems[m].len() { mems[m][a] } else { 0 }
+            }
+        }
+        v[t.to.to_u64()] = x
+    }
+}
 
 /// Applies the clock edge: registers and memory writes, all from the values in `frame`.
-pub fn State.advance(mut _s: State, _c: Circuit, _frame: Frame) {}
+pub fn State.advance(mut s: State, c: Circuit, frame: Frame) {
+    for r in c.plan.loads {
+        if r.en is .Some(en) && frame.values[en.to_u64()] == 0 { continue }
+        s.regs[r.slot.to_u64()] = frame.values[r.next.to_u64()]
+    }
+    for w in c.plan.stores {
+        if frame.values[w.en.to_u64()] == 0 { continue }
+        let m = w.mem.to_u64()
+        let at = frame.values[w.addr.to_u64()]
+        if at < s.mems[m].len() { s.mems[m][at] = frame.values[w.data.to_u64()] }
+    }
+}
 
 /// The first `Check` that is 0 in `frame`, as an index into `Netlist.properties`.
-pub fn broken_check(_c: Circuit, _frame: Frame) -> Option<u64> { .None }
+pub fn broken_check(c: Circuit, frame: Frame) -> Option<u64> {
+    for w in c.plan.checks {
+        if frame.values[w.cond.to_u64()] == 0 { return .Some(w.property) }
+    }
+    .None
+}
 
 /// Whether every `Assume` holds in `frame`.
-pub fn assumptions_hold(_c: Circuit, _frame: Frame) -> bool { true }
+pub fn assumptions_hold(c: Circuit, frame: Frame) -> bool {
+    for w in c.plan.assumes {
+        if frame.values[w.cond.to_u64()] == 0 { return false }
+    }
+    true
+}
 
 /// One recorded cycle: every node's value, indexed like `Frame.values`.
 pub struct Trace { pub cycles: Vec<Vec<u64>> }
@@ -43,3 +333,150 @@ pub struct Violation {
 
 /// The circuit has no signal with this name.
 pub struct NoSignal { pub name: str }
+
+/// A value or a memory index was larger than `most`, the largest one `name` can take.
+pub struct OutOfRange {
+    pub name: str
+    pub most: u64
+    pub actual: u64
+}
+
+/// A circuit being run by hand, with signals reached by name.
+///
+/// `Assume` properties are not enforced here: `step` only stops on a broken `Check`.
+pub struct Sim {
+    priv circuit: Circuit
+    priv state: State
+    priv frame: Frame
+    priv inputs: Vec<u64>
+    // Names of nodes and outputs, to a position in `Netlist.nodes`.
+    priv signals: Map<str, u64>
+    // Names of inputs, to a position in `Circuit.inputs`.
+    priv ports: Map<str, u64>
+    // Names of memories, to a position in `Netlist.mems`.
+    priv mems: Map<str, u64>
+    priv trace: Trace
+    priv recording: bool
+    // Whether `frame` matches the current state and inputs.
+    priv fresh: bool
+    // Whether the last cycle in `trace` is this one, left there by a failed `step`.
+    priv stopped: bool
+    priv cycle: u64
+}
+
+/// Starts at reset with every input at 0 and recording on.
+pub fn Sim.new(move c: Circuit) -> Sim {
+    let signals: Map<str, u64> = Map.new()
+    let ports: Map<str, u64> = Map.new()
+    let mems: Map<str, u64> = Map.new()
+    let net = c.netlist()
+    for o in net.outputs { signals.insert(o.name.clone(), o.node.index.to_u64()) }
+    for i in 0..net.nodes.len() { signals.insert(net.nodes[i].name.clone(), i) }
+    for i in 0..c.inputs().len() { ports.insert(net.node(c.inputs()[i]).name.clone(), i) }
+    for i in 0..net.mems.len() { mems.insert(net.mems[i].name.clone(), i) }
+    let state = State.reset(c)
+    let frame = Frame.new(c)
+    let inputs: Vec<u64> = Vec.filled(ports.len(), 0)
+    Sim {
+        circuit: move c
+        state: move state
+        frame: move frame
+        inputs: move inputs
+        signals: move signals
+        ports: move ports
+        mems: move mems
+        trace: Trace { cycles: [] }
+        recording: true
+        fresh: false
+        stopped: false
+        cycle: 0
+    }
+}
+
+/// Drives an input. It keeps this value until it is set again.
+pub fn Sim.set(mut s: Sim, name: str, value: u64) fails { NoSignal, OutOfRange } {
+    let .Some(i) = s.ports.lookup(name) else { fail NoSignal { name: name.clone() } }
+    let most = s.circuit.plan.ports[i].mask
+    if value > most { fail OutOfRange { name: name.clone(), most, actual: value } }
+    s.inputs[i] = value
+    s.fresh = false
+}
+
+/// Reads any node or output in the current cycle, with the current inputs.
+pub fn Sim.get(mut s: Sim, name: str) -> u64 fails { NoSignal } {
+    let .Some(i) = s.signals.lookup(name) else { fail NoSignal { name: name.clone() } }
+    refresh(mut s)
+    s.frame.values[i]
+}
+
+/// Runs one clock cycle. A broken `Check` stops it before the clock edge.
+pub fn Sim.step(mut s: Sim) fails { Violation } {
+    refresh(mut s)
+    if s.recording {
+        // A step tried again after a violation replaces the cycle it left behind.
+        if s.stopped { s.trace.cycles.truncate(s.trace.cycles.len() - 1) }
+        s.trace.cycles.push(s.frame.values.clone())
+        s.stopped = true
+    }
+    if broken_check(s.circuit, s.frame) is .Some(p) {
+        fail Violation { property: s.circuit.netlist().properties[p].name.clone(), cycle: s.cycle }
+    }
+    s.state.advance(s.circuit, s.frame)
+    s.cycle += 1
+    s.fresh = false
+    s.stopped = false
+}
+
+priv fn refresh(mut s: Sim) {
+    if s.fresh { return }
+    evaluate(s.circuit, s.state, s.inputs, mut s.frame)
+    s.fresh = true
+}
+
+/// How many clock edges have passed since reset.
+pub fn Sim.cycle(s: Sim) -> u64 { s.cycle }
+/// The cycles recorded so far.
+pub fn Sim.trace(s: Sim) -> view Trace { s.trace }
+/// The circuit being run.
+pub fn Sim.circuit(s: Sim) -> view Circuit { s.circuit }
+
+/// Turns recording on or off and drops what was recorded. Long runs should turn it off,
+/// because every recorded cycle keeps a copy of every signal.
+pub fn Sim.record(mut s: Sim, on: bool) {
+    s.recording = on
+    s.stopped = false
+    s.trace.cycles.clear()
+}
+
+/// Goes back to how `Sim.new` left it: inputs at 0, an empty trace, and no poked values.
+/// Recording stays on or off.
+pub fn Sim.reset(mut s: Sim) {
+    s.state = State.reset(s.circuit)
+    for i in 0..s.inputs.len() { s.inputs[i] = 0 }
+    s.trace.cycles.clear()
+    s.fresh = false
+    s.stopped = false
+    s.cycle = 0
+}
+
+/// Reads word `index` of a memory.
+pub fn Sim.peek(s: Sim, mem: str, index: u64) -> u64 fails { NoSignal, OutOfRange } {
+    s.state.mems[find_word(s, mem, index)?][index]
+}
+
+/// Changes word `index` of a memory at once, without a clock edge.
+pub fn Sim.poke(mut s: Sim, mem: str, index: u64, value: u64) fails { NoSignal, OutOfRange } {
+    let m = find_word(s, mem, index)?
+    let most = mask(s.circuit.netlist().mems[m].width)
+    if value > most { fail OutOfRange { name: mem.clone(), most, actual: value } }
+    s.state.mems[m][index] = value
+    s.fresh = false
+}
+
+/// The position of a memory that has a word at `index`.
+priv fn find_word(s: Sim, mem: str, index: u64) -> u64 fails { NoSignal, OutOfRange } {
+    let .Some(m) = s.mems.lookup(mem) else { fail NoSignal { name: mem.clone() } }
+    let depth = s.state.mems[m].len()
+    if index >= depth { fail OutOfRange { name: mem.clone(), most: depth - 1, actual: index } }
+    m
+}

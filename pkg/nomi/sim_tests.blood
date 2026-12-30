@@ -1,0 +1,432 @@
+namespace nomi
+
+priv fn sim_of(move net: Netlist) -> Sim fails { Faults } { Sim.new(elaborate(move net)?) }
+
+/// An adder made only of 1-bit gates, with the carry passed from bit to bit.
+priv fn ripple_adder(width: Width) -> Netlist {
+    let b = Builder.new("ripple")
+    let x = b.input("x", width)
+    let y = b.input("y", width)
+    let carry = b.lit(0, 1)
+    let sum = carry
+    for i in 0..width.to_u64() {
+        let p = b.bit(x, i.to_u8())
+        let q = b.bit(y, i.to_u8())
+        let half = b.xor(p, q)
+        let digit = b.xor(half, carry)
+        let both = b.and(p, q)
+        let passed = b.and(half, carry)
+        carry = b.or(both, passed)
+        sum = if i == 0 { digit } else { b.concat(digit, sum) }
+    }
+    b.output("sum", sum)
+    b.output("carry", carry)
+    b.finish()
+}
+
+test "a ripple-carry adder adds every pair of 4-bit numbers" {
+    let s = sim_of(ripple_adder(4))?
+    for x in 0..16 {
+        for y in 0..16 {
+            s.set("x", x)?
+            s.set("y", y)?
+            assert s.get("sum")? + 16 * s.get("carry")? == x + y
+        }
+    }
+}
+
+test "a counter holds its value while disabled" {
+    let s = sim_of(sample_counter(4))?
+    s.set("en", 1)?
+    for _ in 0..5 { s.step()? }
+    assert s.get("q")? == 5
+    s.set("en", 0)?
+    for _ in 0..4 {
+        s.step()?
+        assert s.get("count")? == 5
+    }
+    s.set("en", 1)?
+    for _ in 0..12 { s.step()? }
+    assert s.get("q")? == 1
+    assert s.cycle() == 21
+}
+
+test "registers swap using the values from before the edge" {
+    let b = Builder.new("swap")
+    let p = b.reg("p", 8, 1)
+    let q = b.reg("q", 8, 2)
+    b.drive(p, q)
+    b.drive(q, p)
+    let still = b.reg("still", 8, 7)
+    let _ = still
+    let s = sim_of(b.finish())?
+    s.step()?
+    assert s.get("p")? == 2
+    assert s.get("q")? == 1
+    assert s.get("still")? == 7
+}
+
+// Reference math, one bit at a time, so that it shares nothing with the simulator.
+
+priv fn bit_at(x: u64, i: u64) -> u64 { if i < 64 { (x >> i) & 1 } else { 0 } }
+
+priv fn slow_add(x: u64, y: u64, carry_in: u64, w: u64) -> u64 {
+    let out: u64 = 0
+    let carry = carry_in
+    for i in 0..w {
+        let total = bit_at(x, i) + bit_at(y, i) + carry
+        out |= (total & 1) << i
+        carry = total >> 1
+    }
+    out
+}
+
+priv fn slow_not(x: u64, w: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..w { out |= (1 - bit_at(x, i)) << i }
+    out
+}
+
+priv fn slow_shl(x: u64, by: u64, w: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..w {
+        if i >= by { out |= bit_at(x, i - by) << i }
+    }
+    out
+}
+
+priv fn slow_shr(x: u64, by: u64, w: u64, fill: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..w {
+        let b = if by < w && i + by < w { bit_at(x, i + by) } else { fill }
+        out |= b << i
+    }
+    out
+}
+
+priv fn slow_mul(x: u64, y: u64, w: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..w {
+        if bit_at(y, i) == 1 { out = slow_add(out, slow_shl(x, i, w), 0, w) }
+    }
+    out
+}
+
+/// Flipping the sign bit turns signed order into unsigned order.
+priv fn slow_lts(x: u64, y: u64, w: u64) -> bool {
+    let sign: u64 = 1 << (w - 1)
+    (x ^ sign) < (y ^ sign)
+}
+
+priv fn one_if(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+priv fn expected_binary(op: BinaryOp, x: u64, y: u64, w: u64) -> u64 {
+    match op {
+        .And => x & y
+        .Or => x | y
+        .Xor => x ^ y
+        .Add => slow_add(x, y, 0, w)
+        .Sub => slow_add(x, slow_not(y, w), 1, w)
+        .Mul => slow_mul(x, y, w)
+        .Eq => one_if(x == y)
+        .Ne => one_if(x != y)
+        .LtU => one_if(x < y)
+        .LtS => one_if(slow_lts(x, y, w))
+        .GeU => one_if(x >= y)
+        .GeS => one_if(!slow_lts(x, y, w))
+        .Shl => slow_shl(x, y, w)
+        .ShrU => slow_shr(x, y, w, 0)
+        .ShrS => slow_shr(x, y, w, bit_at(x, w - 1))
+    }
+}
+
+priv fn expected_unary(op: UnaryOp, x: u64, w: u64) -> u64 {
+    let ones: u64 = 0
+    for i in 0..w { ones += bit_at(x, i) }
+    match op {
+        .Not => slow_not(x, w)
+        .Neg => slow_add(0, slow_not(x, w), 1, w)
+        .AndAll => one_if(ones == w)
+        .OrAll => one_if(ones > 0)
+        .XorAll => ones % 2
+    }
+}
+
+const BINARY_OPS: [BinaryOp; 15] = [.And, .Or, .Xor, .Add, .Sub, .Mul, .Eq, .Ne, .LtU, .LtS, .GeU, .GeS, .Shl, .ShrU, .ShrS]
+const UNARY_OPS: [UnaryOp; 5] = [.Not, .Neg, .AndAll, .OrAll, .XorAll]
+const WIDTHS: [u8; 4] = [1, 8, 32, 64]
+
+/// Every operator on `x` and `y`, plus the shifts by an 8-bit `by`.
+priv fn all_ops(width: Width) -> Netlist {
+    let b = Builder.new("ops")
+    let x = b.input("x", width)
+    let y = b.input("y", width)
+    let by = b.input("by", 8)
+    for op in BINARY_OPS {
+        let w = if op is .Eq | .Ne | .LtU | .LtS | .GeU | .GeS { Width(1) } else { width }
+        b.net.nodes.push(Node { name: "$op", width: w, op: .Binary { op, a: x.id, b: y.id } })
+    }
+    for op in UNARY_OPS {
+        let w = if op is .Not | .Neg { width } else { Width(1) }
+        b.net.nodes.push(Node { name: "$op", width: w, op: .Unary { op, a: x.id } })
+    }
+    let left = b.shl(x, by)
+    let _ = b.name(left, "left")
+    let right = b.shru(x, by)
+    let _ = b.name(right, "right")
+    let signed = b.shrs(x, by)
+    let _ = b.name(signed, "signed")
+    b.finish()
+}
+
+/// A value of `w` bits. The edges, where mistakes hide, come up often.
+priv fn draw_value(mut t: std.Tape, w: Width) -> u64 {
+    let most = mask(w)
+    match t.pick(6) {
+        0 => 0
+        1 => most
+        2 => most ^ (most >> 1)
+        3 => most >> 1
+        4 => t.pick(70) & most
+        _ => t.pick_any() & most
+    }
+}
+
+test "every operator matches slow math" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for bits in WIDTHS {
+        let width = Width(bits)
+        let w = bits.to_u64()
+        let s = sim_of(all_ops(width))?
+        for _ in 0..6 {
+            let x = draw_value(mut t, width)
+            let y = draw_value(mut t, width)
+            let by = t.pick(80)
+            s.set("x", x)?
+            s.set("y", y)?
+            s.set("by", by)?
+            for op in BINARY_OPS {
+                std.test.assert_eq("$op at $w: $x, $y", s.get("$op")?, expected_binary(op, x, y, w))
+            }
+            for op in UNARY_OPS {
+                std.test.assert_eq("$op at $w: $x", s.get("$op")?, expected_unary(op, x, w))
+            }
+            assert s.get("left")? == slow_shl(x, by, w)
+            assert s.get("right")? == slow_shr(x, by, w, 0)
+            assert s.get("signed")? == slow_shr(x, by, w, bit_at(x, w - 1))
+        }
+    }
+}
+
+test "slices, joins, choices and widening" {
+    let b = Builder.new("t")
+    let x = b.input("x", 64)
+    let sel = b.input("sel", 1)
+    let high = b.slice(x, 63, 32)
+    let low = b.slice(x, 31, 0)
+    let turned = b.concat(low, high)
+    b.output("turned", turned)
+    let top = b.slice(x, 63, 56)
+    let bottom = b.slice(x, 7, 0)
+    let picked = b.mux(sel, top, bottom)
+    b.output("picked", picked)
+    let zeros = b.zext(top, 64)
+    b.output("zeros", zeros)
+    let signs = b.sext(top, 64)
+    b.output("signs", signs)
+    let some = b.sext(top, 12)
+    b.output("some", some)
+    let whole = b.sext(x, 64)
+    b.output("whole", whole)
+    let s = sim_of(b.finish())?
+    s.set("x", 0x8123_4567_89ab_cdef)?
+    assert s.get("turned")? == 0x89ab_cdef_8123_4567
+    assert s.get("picked")? == 0xef
+    s.set("sel", 1)?
+    assert s.get("picked")? == 0x81
+    assert s.get("zeros")? == 0x81
+    assert s.get("signs")? == 0xffff_ffff_ffff_ff81
+    assert s.get("some")? == 0xf81
+    assert s.get("whole")? == 0x8123_4567_89ab_cdef
+}
+
+/// A memory of five words with its ports on inputs.
+priv fn sample_bank() -> Netlist {
+    let b = Builder.new("bank")
+    let en = b.input("en", 1)
+    let at = b.input("at", 3)
+    let data = b.input("data", 8)
+    let bank = b.mem("bank", 8, 5, [10, 11])
+    b.write(bank, en, at, data)
+    let word = b.read(bank, at)
+    b.output("word", word)
+    b.finish()
+}
+
+test "a memory read sees the word from before the write" {
+    let s = sim_of(sample_bank())?
+    s.set("at", 1)?
+    s.set("data", 99)?
+    s.set("en", 1)?
+    assert s.get("word")? == 11
+    s.step()?
+    assert s.get("word")? == 99
+    s.set("en", 0)?
+    s.set("data", 5)?
+    s.step()?
+    assert s.get("word")? == 99
+    s.set("at", 0)?
+    assert s.get("word")? == 10
+    s.set("at", 4)?
+    assert s.get("word")? == 0
+}
+
+test "memory accesses past the depth read 0 and write nothing" {
+    let c = elaborate(sample_bank())?
+    let state = State.reset(c)
+    let before = state.clone()
+    let frame = Frame.new(c)
+    evaluate(c, state, [1, 6, 99], mut frame)
+    let .Some(word) = c.netlist().find("_3") else { fail NoSignal { name: "_3" } }
+    assert frame.get(word) == 0
+    state.advance(c, frame)
+    assert state == before
+}
+
+/// Why a memory access was refused, or "ok".
+priv fn poke_result(mut s: Sim, mem: str, index: u64, value: u64) -> str {
+    s.poke(mem, index, value) catch {
+        NoSignal { name } => { return "no $name" }
+        OutOfRange { name, most, actual } => { return "$name $actual over $most" }
+    }
+    "ok"
+}
+
+/// Why an input was refused, or "ok".
+priv fn set_result(mut s: Sim, name: str, value: u64) -> str {
+    s.set(name, value) catch {
+        NoSignal { name: n } => { return "no $n" }
+        OutOfRange { name: n, most, actual } => { return "$n $actual over $most" }
+    }
+    "ok"
+}
+
+test "peek and poke reach memory words and refuse bad ones" {
+    let s = sim_of(sample_bank())?
+    assert s.peek("bank", 1)? == 11
+    s.poke("bank", 4, 77)?
+    s.set("at", 4)?
+    assert s.get("word")? == 77
+    assert poke_result(mut s, "bank", 5, 0) == "bank 5 over 4"
+    assert poke_result(mut s, "bank", 0, 256) == "bank 256 over 255"
+    assert poke_result(mut s, "word", 0, 0) == "no word"
+    let past: Option<u64> = try s.peek("bank", 5)
+    assert past == .None
+    s.reset()
+    assert s.peek("bank", 4)? == 0
+    assert s.get("word")? == 10
+}
+
+test "names and values are checked at the edge" {
+    let s = sim_of(sample_counter(4))?
+    let missing: Option<u64> = try s.get("nothing")
+    assert missing == .None
+    assert set_result(mut s, "en", 2) == "en 2 over 1"
+    assert set_result(mut s, "count", 1) == "no count"
+    assert set_result(mut s, "en", 1) == "ok"
+    s.set("en", 0)?
+    assert s.get("en")? == 0
+}
+
+/// A counter that must stay below `limit`.
+priv fn limited_counter(limit: u64) -> Netlist {
+    let b = Builder.new("limited")
+    let count = b.reg("count", 4)
+    let one = b.lit(1, 4)
+    let next = b.add(count, one)
+    b.drive(count, next)
+    let most = b.lit(limit, 4)
+    let ok = b.ltu(count, most)
+    b.cover("seen", ok)
+    b.check("below_limit", ok)
+    b.finish()
+}
+
+test "a broken check stops the run at the right cycle" {
+    let s = sim_of(limited_counter(3))?
+    for _ in 0..3 { s.step()? }
+    let at: u64 = 99
+    let property = ""
+    for _ in 0..2 {
+        s.step() catch {
+            Violation { property: p, cycle } => {
+                at = cycle
+                property = p.clone()
+            }
+        }
+    }
+    assert at == 3
+    assert property == "below_limit"
+    assert s.cycle() == 3
+    assert s.get("count")? == 3
+    // Trying again does not record the failing cycle twice.
+    assert s.trace().cycles.len() == 4
+    assert s.trace().cycles[3][0] == 3
+}
+
+test "recording can be switched off" {
+    let s = sim_of(sample_counter(8))?
+    s.set("en", 1)?
+    s.step()?
+    assert s.trace().cycles.len() == 1
+    s.record(false)
+    for _ in 0..10 { s.step()? }
+    assert s.trace().cycles.is_empty()
+    assert s.get("q")? == 11
+    s.record(true)
+    s.step()?
+    assert s.trace().cycles.len() == 1
+    s.reset()
+    assert s.cycle() == 0
+    assert s.get("q")? == 0
+    assert s.get("en")? == 0
+}
+
+test "checks and assumptions are read from a frame" {
+    let b = Builder.new("t")
+    let x = b.input("x", 1)
+    let y = b.input("y", 1)
+    b.assume("x_on", x)
+    b.check("y_on", y)
+    let c = elaborate(b.finish())?
+    let state = State.reset(c)
+    let frame = Frame.new(c)
+    evaluate(c, state, [1, 0], mut frame)
+    assert assumptions_hold(c, frame)
+    assert broken_check(c, frame) == .Some(1)
+    evaluate(c, state, [0, 1], mut frame)
+    assert !assumptions_hold(c, frame)
+    assert broken_check(c, frame) == .None
+}
+
+/// Runs `cycles` cycles and traps if any of them allocates.
+@budget(max_heap_allocs: 0)
+priv fn run_without_heap(c: Circuit, mut state: State, mut frame: Frame, inputs: [u64], cycles: u64) {
+    for _ in 0..cycles {
+        evaluate(c, state, inputs, mut frame)
+        state.advance(c, frame)
+    }
+}
+
+test "running a cycle never allocates" {
+    let c = elaborate(sample_bank())?
+    let state = State.reset(c)
+    let frame = Frame.new(c)
+    run_without_heap(c, mut state, mut frame, [1, 2, 42], 50)
+    assert state.mems[0][2] == 42
+    let ops = elaborate(all_ops(64))?
+    let ops_state = State.reset(ops)
+    let ops_frame = Frame.new(ops)
+    run_without_heap(ops, mut ops_state, mut ops_frame, [3, 4, 5], 50)
+    assert ops_frame.values[0] == 3
+}
