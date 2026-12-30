@@ -1,0 +1,19 @@
+namespace nomi.check
+
+/// The example in the README.
+priv fn readme_counter() -> nomi.Netlist {
+    let b = nomi.Builder.new("counter")
+    let en = b.input("en", 1)
+    let count = b.reg("count", 4)
+    let last = b.eq_lit(count, 9)
+    let bumped = b.add(count, b.lit(1, 4))
+    b.drive_when(count, en, b.mux(last, b.lit(0, 4), bumped))
+    b.check("stays_below_ten", b.ltu(count, b.lit(10, 4)))
+    b.output("q", count)
+    b.finish()
+}
+
+test "the README example is proved" {
+    let report = prove(nomi.elaborate(readme_counter())?)
+    assert report.is_proved()
+}

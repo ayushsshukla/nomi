@@ -6,17 +6,47 @@
 
 nomi is a library for designing and checking digital hardware. You describe a circuit once, and simulation, proof, equivalence checking, mutation testing and Verilog output all read the same compiled form.
 
-> **Early days.** nomi is under construction, and Blood itself is pre-alpha.
+> **Early days.** nomi is 0.1, and Blood itself is pre-alpha. Expect both to change.
+
+## What it does
+
+| | |
+|---|---|
+| **Design** | A builder with explicit widths. All mistakes are reported at once, each with a signal name. |
+| **Simulate** | About 470,000 cycles a second on a 1,000-node circuit, on one 2.3 GHz core. |
+| **Prove** | Explores every reachable state of a small design and returns the shortest failing run. |
+| **Compare** | Proves that two designs behave the same, or shows inputs that tell them apart. |
+| **Test your checks** | Plants faults in a design and shows which ones your checks miss. |
+| **Output** | Verilog, VCD, hex vectors and terminal waveforms. |
+| **Work with agents** | One set of operations behind the library, the `nomi` command and an MCP server. |
+
+nomi says `proved` only when it has explored every state. Anything less is `bounded` or `sampled`.
+
+## A RISC-V core, checked against PicoRV32
+
+[`examples/riscv`](examples/riscv) is an RV32I processor written in nomi. Its Verilog takes the place of [PicoRV32](https://github.com/YosysHQ/picorv32) in the same testbench, and makes identical bus writes on 78 programs, including PicoRV32's own 37 RV32I instruction tests.
+
+It covers PicoRV32's plain RV32I configuration and its ten basic ports. It is not cycle-exact, and [its README](examples/riscv/README.md) lists every known difference.
+
+## Example
 
 ```rust
-let b = nomi.Builder.new("counter")
-let en = b.input("en", 1)
-let count = b.reg("count", 8)
-let one = b.lit(1, 8)
-let bumped = b.add(count, one)
-b.drive_when(count, en, bumped)
-b.output("q", count)
-let circuit = nomi.elaborate(b.finish())?
+fn counter() -> nomi.Netlist {
+    let b = nomi.Builder.new("counter")
+    let en = b.input("en", 1)
+    let count = b.reg("count", 4)
+    let last = b.eq_lit(count, 9)
+    let bumped = b.add(count, b.lit(1, 4))
+    b.drive_when(count, en, b.mux(last, b.lit(0, 4), bumped))
+    b.check("stays_below_ten", b.ltu(count, b.lit(10, 4)))
+    b.output("q", count)
+    b.finish()
+}
+
+test "the counter stays below ten" {
+    let report = nomi.check.prove(nomi.elaborate(counter())?)
+    assert report.is_proved()
+}
 ```
 
 ## Build
@@ -24,9 +54,24 @@ let circuit = nomi.elaborate(b.finish())?
 nomi needs Blood 0.0.28 and Clang 16 or newer.
 
 ```sh
-blood check
-blood test
+blood test --release
+blood build nomi_cli.main -o build/nomi
+build/nomi --help
 ```
+
+The Verilog comparisons also need Yosys (`pip install yowasp-yosys`).
+
+## Where things are
+
+| Folder | Contents |
+|---|---|
+| `pkg/nomi` | Netlists, elaboration and simulation |
+| `pkg/check` | Proof, random testing, equivalence and mutation ([guide](docs/checking.md)) |
+| `pkg/emit` | Verilog, VCD, hex and waveforms |
+| `pkg/json` | The JSON circuit format ([reference](docs/format.md)) |
+| `pkg/agent`, `pkg/mcp`, `apps/cli` | Operations, MCP server and command ([guide](docs/guide.md)) |
+| `examples/circuits` | FIFOs, an arbiter, a Gray counter and a handshake register, all proved at small sizes |
+| `examples/riscv` | The RV32I core |
 
 ## Name
 
