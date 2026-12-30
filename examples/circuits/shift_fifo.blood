@@ -1,0 +1,56 @@
+/// The same queue as `sync_fifo`, built a different way.
+namespace nomi.circuits
+
+/// A FIFO that keeps its oldest item in slot 0 and moves every item down on a pop.
+///
+/// It has the ports and behaviour of `sync_fifo`, so the two can be checked against each other.
+/// Compare `dout` only while `empty` is 0.
+pub fn shift_fifo(width: nomi.Width, depth: u64) -> nomi.Netlist
+    requires depth >= 2 && depth <= 65536 && (depth & (depth - 1)) == 0
+{
+    let b = nomi.Builder.new("shift_fifo")
+    let count_width = nomi.Width(nomi.addr_width(depth) + 1)
+
+    let push = b.input("push", 1)
+    let pop = b.input("pop", 1)
+    let din = b.input("din", width)
+
+    let used = b.reg("used", count_width)
+    let slots: Vec<nomi.Wire> = []
+    for i in 0..depth { slots.push(b.reg("slot_$i", width)) }
+
+    let is_full_w = b.eq_lit(used, depth)
+    let is_full = b.name(is_full_w, "is_full")
+    let is_empty_w = b.eq_lit(used, 0)
+    let is_empty = b.name(is_empty_w, "is_empty")
+    let has_room = b.not(is_full)
+    let has_item = b.not(is_empty)
+    let do_push_w = b.and(push, has_room)
+    let do_push = b.name(do_push_w, "do_push")
+    let do_pop_w = b.and(pop, has_item)
+    let do_pop = b.name(do_pop_w, "do_pop")
+
+    // A new item goes just behind the last one, after any shift in the same cycle.
+    let popped = b.zext(do_pop, count_width)
+    let tail_w = b.sub(used, popped)
+    let tail = b.name(tail_w, "tail")
+    let zero = b.lit(0, width)
+    for i in 0..depth {
+        // Zeros come in at the far end, so an unused slot is always 0.
+        let above = if i + 1 < depth { slots[i + 1] } else { zero }
+        let shifted = b.mux(do_pop, above, slots[i])
+        let is_tail = b.eq_lit(tail, i)
+        let write_here = b.and(do_push, is_tail)
+        let next = b.mux(write_here, din, shifted)
+        b.drive(slots[i], next)
+    }
+    count_items(mut b, used, do_push, do_pop)
+
+    b.output_when("dout", slots[0], has_item)
+    b.output("full", is_full)
+    b.output("empty", is_empty)
+    b.output("count", used)
+
+    check_fifo_flags(mut b, used, is_full, is_empty, do_push, do_pop, depth)
+    b.finish()
+}

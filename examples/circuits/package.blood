@@ -1,0 +1,7 @@
+/// `nomi.circuits`: small circuits that show how to use nomi and give its engines something to check.
+Package {
+    name: "nomi.circuits"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "nomi" }]
+}

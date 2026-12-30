@@ -1,0 +1,195 @@
+/// A first-in first-out queue on a memory, with one read and one write pointer.
+namespace nomi.circuits
+
+/// The signals of a FIFO that a check can watch from outside.
+@derive(Copy)
+priv struct FifoPorts {
+    push: nomi.Wire
+    pop: nomi.Wire
+    din: nomi.Wire
+    dout: nomi.Wire
+    full: nomi.Wire
+    empty: nomi.Wire
+}
+
+/// A FIFO of `depth` items. `depth` must be a power of two.
+///
+/// Inputs: `push`, `pop`, `din`. Outputs: `dout`, `full`, `empty`, `count`.
+/// `dout` shows the oldest item, and means something only while `empty` is 0.
+/// A push while full is ignored, even with a pop in the same cycle. A pop while empty is ignored,
+/// even with a push in the same cycle.
+pub fn sync_fifo(width: nomi.Width, depth: u64) -> nomi.Netlist
+    requires depth >= 2 && depth <= 65536 && (depth & (depth - 1)) == 0
+{
+    let b = nomi.Builder.new("sync_fifo")
+    let _ = build_sync_fifo(mut b, width, depth)
+    b.finish()
+}
+
+/// `sync_fifo` with one more input, `mark`, and a check that items leave in the order they arrived.
+///
+/// Raising `mark` during an accepted push tags that item. The circuit remembers the item's value and
+/// how many items are ahead of it. When none are left, `dout` must be that value. One tag at a time is
+/// enough: the environment may tag any item, so a FIFO that mishandles one item fails for some choice.
+pub fn sync_fifo_with_order_check(width: nomi.Width, depth: u64) -> nomi.Netlist
+    requires depth >= 2 && depth <= 65536 && (depth & (depth - 1)) == 0
+{
+    let b = nomi.Builder.new("sync_fifo_with_order_check")
+    let ports = build_sync_fifo(mut b, width, depth)
+    check_order(mut b, ports, depth)
+    b.finish()
+}
+
+priv fn build_sync_fifo(mut b: nomi.Builder, width: nomi.Width, depth: u64) -> FifoPorts {
+    let index_bits: u8 = nomi.addr_width(depth)
+    // Pointers have one bit more than an index needs, so a full FIFO differs from an empty one.
+    let ptr_width = nomi.Width(index_bits + 1)
+
+    let push = b.input("push", 1)
+    let pop = b.input("pop", 1)
+    let din = b.input("din", width)
+
+    let slots = b.mem("slots", width, depth)
+    let wr_ptr = b.reg("wr_ptr", ptr_width)
+    let rd_ptr = b.reg("rd_ptr", ptr_width)
+    let used = b.reg("used", ptr_width)
+
+    let is_full_w = b.eq_lit(used, depth)
+    let is_full = b.name(is_full_w, "is_full")
+    let is_empty_w = b.eq_lit(used, 0)
+    let is_empty = b.name(is_empty_w, "is_empty")
+
+    let has_room = b.not(is_full)
+    let has_item = b.not(is_empty)
+    let do_push_w = b.and(push, has_room)
+    let do_push = b.name(do_push_w, "do_push")
+    let do_pop_w = b.and(pop, has_item)
+    let do_pop = b.name(do_pop_w, "do_pop")
+
+    let wr_index_w = b.slice(wr_ptr, index_bits - 1, 0)
+    let wr_index = b.name(wr_index_w, "wr_index")
+    let rd_index_w = b.slice(rd_ptr, index_bits - 1, 0)
+    let rd_index = b.name(rd_index_w, "rd_index")
+    b.write(slots, do_push, wr_index, din)
+    let head_w = b.read(slots, rd_index)
+    let head = b.name(head_w, "head")
+
+    let one = b.lit(1, ptr_width)
+    let wr_next_w = b.add(wr_ptr, one)
+    let wr_next = b.name(wr_next_w, "wr_next")
+    let rd_next_w = b.add(rd_ptr, one)
+    let rd_next = b.name(rd_next_w, "rd_next")
+    b.drive_when(wr_ptr, do_push, wr_next)
+    b.drive_when(rd_ptr, do_pop, rd_next)
+    count_items(mut b, used, do_push, do_pop)
+
+    b.output_when("dout", head, has_item)
+    b.output("full", is_full)
+    b.output("empty", is_empty)
+    b.output("count", used)
+
+    check_fifo_flags(mut b, used, is_full, is_empty, do_push, do_pop, depth)
+    let distance = b.sub(wr_ptr, rd_ptr)
+    let pointers_agree = b.eq(used, distance)
+    b.check("count_matches_pointers", pointers_agree)
+    // The write index is below the read index only after it has gone round the end of the memory.
+    let wrapped = b.ltu(wr_index, rd_index)
+    b.cover("wraps", wrapped)
+
+    FifoPorts { push, pop, din, dout: head, full: is_full, empty: is_empty }
+}
+
+/// Drives `used`: one more for a push alone, one less for a pop alone.
+priv fn count_items(mut b: nomi.Builder, used: nomi.Wire, do_push: nomi.Wire, do_pop: nomi.Wire) {
+    let no_push = b.not(do_push)
+    let no_pop = b.not(do_pop)
+    let grows_w = b.and(do_push, no_pop)
+    let grows = b.name(grows_w, "grows")
+    let shrinks_w = b.and(do_pop, no_push)
+    let shrinks = b.name(shrinks_w, "shrinks")
+    let one = b.lit(1, used.width)
+    let more = b.add(used, one)
+    let less = b.sub(used, one)
+    let less_or_same = b.mux(shrinks, less, used)
+    let next = b.mux(grows, more, less_or_same)
+    b.drive(used, next)
+}
+
+/// The checks and covers that every FIFO here shares.
+priv fn check_fifo_flags(
+    mut b: nomi.Builder,
+    used: nomi.Wire,
+    is_full: nomi.Wire,
+    is_empty: nomi.Wire,
+    do_push: nomi.Wire,
+    do_pop: nomi.Wire,
+    depth: u64,
+) {
+    let both = b.and(is_full, is_empty)
+    let not_both = b.not(both)
+    b.check("not_full_and_empty", not_both)
+    let limit = b.lit(depth, used.width)
+    let in_bounds = b.geu(limit, used)
+    b.check("count_in_bounds", in_bounds)
+
+    b.cover("reaches_full", is_full)
+    let push_and_pop = b.and(do_push, do_pop)
+    b.cover("push_and_pop", push_and_pop)
+}
+
+/// Follows one tagged item through a FIFO, using only its ports and its own item count.
+/// Sharing nothing with the FIFO's insides means a bug there cannot hide itself.
+priv fn check_order(mut b: nomi.Builder, ports: FifoPorts, depth: u64) {
+    let count_width = nomi.Width(nomi.addr_width(depth) + 1)
+    let mark = b.input("mark", 1)
+
+    let has_room = b.not(ports.full)
+    let has_item = b.not(ports.empty)
+    let pushed = b.and(ports.push, has_room)
+    let popped = b.and(ports.pop, has_item)
+    let popped_wide = b.zext(popped, count_width)
+    let pushed_wide = b.zext(pushed, count_width)
+
+    // Items inside, counted from the ports alone.
+    let inside = b.reg("order_inside", count_width)
+    let left_after_pop = b.sub(inside, popped_wide)
+    let inside_next = b.add(left_after_pop, pushed_wide)
+    b.drive(inside, inside_next)
+
+    let tagged = b.reg("order_tagged", 1)
+    let ahead = b.reg("order_ahead", count_width)
+    let value = b.reg("order_value", ports.din.width)
+
+    let free = b.not(tagged)
+    let mark_push = b.and(mark, pushed)
+    let tag_now = b.and(mark_push, free)
+    let none_ahead = b.eq_lit(ahead, 0)
+    let at_head_w = b.and(tagged, none_ahead)
+    let at_head = b.name(at_head_w, "order_at_head")
+    let leaving = b.and(at_head, popped)
+    let not_leaving = b.not(leaving)
+    let staying = b.and(tagged, not_leaving)
+
+    let tagged_next = b.or(tag_now, staying)
+    b.drive(tagged, tagged_next)
+    let ahead_after_pop = b.sub(ahead, popped_wide)
+    let ahead_kept = or_zero(mut b, staying, ahead_after_pop)
+    let ahead_next = b.mux(tag_now, left_after_pop, ahead_kept)
+    b.drive(ahead, ahead_next)
+    let value_kept = or_zero(mut b, staying, value)
+    let value_next = b.mux(tag_now, ports.din, value_kept)
+    b.drive(value, value_next)
+
+    let same_value = b.eq(ports.dout, value)
+    let correct = b.and(has_item, same_value)
+    let in_order = implies(mut b, at_head, correct)
+    b.check("order_kept", in_order)
+    // Shows the check has teeth: a tagged item that waited behind others does reach the head.
+    let waited = b.reg("order_waited", 1)
+    let some_ahead = b.not(none_ahead)
+    let waiting = b.or(waited, some_ahead)
+    let waited_next = b.and(staying, waiting)
+    b.drive(waited, waited_next)
+    let arrives = b.and(at_head, waited)
+    b.cover("order_checked", arrives)
+}

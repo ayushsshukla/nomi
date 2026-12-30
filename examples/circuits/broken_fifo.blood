@@ -1,0 +1,85 @@
+/// `sync_fifo` with a mistake put in on purpose, for testing the engines that look for mistakes.
+namespace nomi.circuits
+
+/// A mistake that people make in real FIFOs.
+@derive(Copy, Eq, Show)
+pub enum FifoBug {
+    /// A push is accepted while the FIFO is full.
+    PushWhenFull
+    /// The memory is written on every cycle, not only on a push. The slot at the write pointer is free
+    /// until the FIFO is full, so this does harm only then. The flag and count checks cannot see it:
+    /// it takes the order check or a comparison with another FIFO.
+    WriteEnableDropped
+    /// The write pointer goes back to 0 one slot too early and never uses the last slot.
+    PointerWrapsEarly
+    /// A push and a pop in the same cycle count as a push alone.
+    PushPopCountsUp
+}
+
+/// `sync_fifo` with `bug` in it. The ports, checks and covers are unchanged.
+pub fn broken_fifo(width: nomi.Width, depth: u64, bug: FifoBug) -> nomi.Netlist
+    requires depth >= 2 && depth <= 65536 && (depth & (depth - 1)) == 0
+{
+    let net = sync_fifo(width, depth)
+    plant(mut net, depth, bug)
+    net.name = "broken_fifo"
+    net
+}
+
+/// `sync_fifo_with_order_check` with `bug` in it.
+pub fn broken_fifo_with_order_check(width: nomi.Width, depth: u64, bug: FifoBug) -> nomi.Netlist
+    requires depth >= 2 && depth <= 65536 && (depth & (depth - 1)) == 0
+{
+    let net = sync_fifo_with_order_check(width, depth)
+    plant(mut net, depth, bug)
+    net.name = "broken_fifo_with_order_check"
+    net
+}
+
+/// Edits the finished netlist, so everything except the bug stays the same as in the good FIFO.
+priv fn plant(mut net: nomi.Netlist, depth: u64, bug: FifoBug) {
+    let push = named(net, "push")
+    let do_push = named(net, "do_push")
+    match bug {
+        .PushWhenFull => {
+            net.nodes[do_push.index.to_u64()].op = .Binary { op: .And, a: push, b: push }
+        }
+        .WriteEnableDropped => {
+            let always = append(mut net, "bug_always", 1, .Const(1))
+            if net.mems[0].write is .Some(w) {
+                net.mems[0].write = .Some(nomi.Write { en: always, addr: w.addr, data: w.data })
+            }
+        }
+        .PointerWrapsEarly => {
+            // From the slot before the last, step by 2 to reach slot 0 of the next lap.
+            let wr_ptr = named(net, "wr_ptr")
+            let wr_index = named(net, "wr_index")
+            let ptr_width = net.node(wr_ptr).width
+            let index_width = net.node(wr_index).width
+            let early = append(mut net, "bug_early", index_width, .Const(depth - 2))
+            let at_early = append(mut net, "bug_at_early", 1, .Binary { op: .Eq, a: wr_index, b: early })
+            let one = append(mut net, "bug_one", ptr_width, .Const(1))
+            let two = append(mut net, "bug_two", ptr_width, .Const(2))
+            let step = append(mut net, "bug_step", ptr_width, .Mux { sel: at_early, yes: two, no: one })
+            let wr_next = named(net, "wr_next")
+            net.nodes[wr_next.index.to_u64()].op = .Binary { op: .Add, a: wr_ptr, b: step }
+        }
+        .PushPopCountsUp => {
+            let grows = named(net, "grows")
+            net.nodes[grows.index.to_u64()].op = .Binary { op: .And, a: do_push, b: do_push }
+        }
+    }
+}
+
+/// The node called `name`. Traps when it is missing, so a bug is never silently left out.
+priv fn named(net: nomi.Netlist, name: str) -> nomi.NodeId {
+    let found = net.find(name)
+    assert found.is_some()
+    found ?? nomi.NodeId { index: 0 }
+}
+
+priv fn append(mut net: nomi.Netlist, name: str, width: nomi.Width, op: nomi.Op) -> nomi.NodeId {
+    let id = nomi.NodeId { index: net.nodes.len().to_u32() }
+    net.nodes.push(nomi.Node { name: name.clone(), width, op })
+    id
+}

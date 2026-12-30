@@ -1,0 +1,29 @@
+/// Small conditions shared by the circuits.
+namespace nomi.circuits
+
+/// 1 unless `given` is 1 and `then` is 0.
+priv fn implies(mut b: nomi.Builder, given: nomi.Wire, then: nomi.Wire) -> nomi.Wire {
+    let not_given = b.not(given)
+    b.or(not_given, then)
+}
+
+/// 1 when no more than one bit of `x` is 1: taking away 1 clears the lowest set bit.
+priv fn at_most_one_bit(mut b: nomi.Builder, x: nomi.Wire) -> nomi.Wire {
+    let one = b.lit(1, x.width)
+    let below = b.sub(x, one)
+    let rest = b.and(x, below)
+    b.eq_lit(rest, 0)
+}
+
+/// 1 when exactly one bit of `x` is 1.
+priv fn exactly_one_bit(mut b: nomi.Builder, x: nomi.Wire) -> nomi.Wire {
+    let some = b.any(x)
+    let at_most = at_most_one_bit(mut b, x)
+    b.and(some, at_most)
+}
+
+/// `x` while `keep` is 1, otherwise 0. Clearing unused registers leaves fewer states to explore.
+priv fn or_zero(mut b: nomi.Builder, keep: nomi.Wire, x: nomi.Wire) -> nomi.Wire {
+    let zero = b.lit(0, x.width)
+    b.mux(keep, x, zero)
+}
