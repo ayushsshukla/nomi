@@ -4,9 +4,10 @@
     tools/riscv/golden.py                 write examples/riscv/programs
     tools/riscv/golden.py --check         compare with what is there and change nothing
     tools/riscv/golden.py --random 500    write that many random programs instead of 8
+    tools/riscv/golden.py --core nomi     run nomi's Verilog in PicoRV32's place and compare
 
 PicoRV32 comes from --picorv32 or $PICORV32, and is fetched at the pinned commit when neither is
-given. Needs clang, clang++, ld.lld and llvm-objcopy, and yowasp-yosys (or $YOSYS).
+given. `--core nomi` uses the same testbench and never writes a recording. Needs clang, clang++, ld.lld and llvm-objcopy, and yowasp-yosys (or $YOSYS).
 """
 import argparse
 import os
@@ -48,8 +49,8 @@ def find_picorv32(given, build):
     return path
 
 
-def build_simulator(source, build):
-    """Compiles PicoRV32, in its plain RV32I configuration, to a native program."""
+def build_picorv32(source, build):
+    """The real PicoRV32 in its plain RV32I configuration, as a native program."""
     simulator = build / "picorv32-sim"
     if simulator.exists() and simulator.stat().st_mtime > (HERE / "testbench.cc").stat().st_mtime:
         return simulator
@@ -59,15 +60,24 @@ def build_simulator(source, build):
         "ENABLE_IRQ": 0, "CATCH_MISALIGN": 1, "CATCH_ILLINSN": 1,
     }
     flags = " ".join(f"-set {name} {value}" for name, value in settings.items())
-    (build / "convert.ys").write_text(
-        "read_verilog picorv32.v\n"
-        f"chparam {flags} picorv32\n"
-        "hierarchy -check -top picorv32\n"
-        "write_cxxrtl picorv32.cc\n"
-    )
-    yosys = os.environ.get("YOSYS", "yowasp-yosys")
-    run(yosys, "-q", "convert.ys", cwd=build)
-    run("clang++", "-std=c++17", "-O2", "-I", cxxrtl_headers(), "-I", build,
+    return compile_simulator(build, simulator, f"read_verilog picorv32.v\nchparam {flags} picorv32\n")
+
+
+def build_nomi(build):
+    """nomi's core as Verilog, behind a wrapper with PicoRV32's name and ports, as a native program."""
+    folder = build / "nomi"
+    folder.mkdir(exist_ok=True)
+    run("blood", "run", "nomi.riscv_tools.main", "--", folder / "nomi_rv32i.v", cwd=ROOT)
+    (folder / "picorv32.v").write_bytes((HERE / "picorv32.v").read_bytes())
+    return compile_simulator(folder, folder / "nomi-sim", "read_verilog nomi_rv32i.v picorv32.v\n")
+
+
+def compile_simulator(folder, simulator, read):
+    """Turns the module `picorv32` into C++ and compiles it with the testbench."""
+    (folder / "convert.ys").write_text(f"{read}hierarchy -check -top picorv32\nwrite_cxxrtl picorv32.cc\n")
+    # Yosys may be WebAssembly, which only sees the current folder.
+    run(os.environ.get("YOSYS", "yowasp-yosys"), "-q", "convert.ys", cwd=folder)
+    run("clang++", "-std=c++17", "-O2", "-I", cxxrtl_headers(), "-I", folder,
         HERE / "testbench.cc", "-o", simulator)
     return simulator
 
@@ -268,6 +278,7 @@ def main():
     parser.add_argument("--picorv32", default=os.environ.get("PICORV32"))
     parser.add_argument("--build", default=ROOT / "build" / "riscv", type=pathlib.Path)
     parser.add_argument("--out", default=PROGRAMS, type=pathlib.Path)
+    parser.add_argument("--core", choices=["picorv32", "nomi"], default="picorv32")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--random", type=int, default=8, metavar="COUNT")
     parser.add_argument("--random-seed", type=int, default=0)
@@ -275,7 +286,9 @@ def main():
     build = options.build.resolve()
     build.mkdir(parents=True, exist_ok=True)
     source = find_picorv32(options.picorv32, build)
-    simulator = build_simulator(source, build)
+    nomi = options.core == "nomi"
+    simulator = build_nomi(build) if nomi else build_picorv32(source, build)
+    check = options.check or nomi
 
     first = options.random_seed
     groups = {
@@ -291,21 +304,23 @@ def main():
             image, log = record(simulator, build, f"{group}/{name}", words)
             text = console(log)
             if group == "upstream" and text != f"{name}..OK\n":
-                sys.exit(f"{name} failed on PicoRV32: {text!r}")
+                sys.exit(f"{name} failed on {options.core}: {text!r}")
             names.append(name)
             for path, content in [(f"{name}.hex", image), (f"{name}.log", log)]:
                 path = options.out / group / path
-                if options.check:
+                if check:
                     if not path.exists() or path.read_text() != content:
                         stale.append(str(path))
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(content)
-        if not options.check:
+        if not check:
             (options.out / group / "names.txt").write_text("".join(f"{n}\n" for n in names))
-        print(f"{group}: {len(names)} programs ran on PicoRV32 at latencies {LATENCIES}")
+        print(f"{group}: {len(names)} programs ran on {options.core} at latencies {LATENCIES}")
     if stale:
-        sys.exit("out of date: " + ", ".join(stale))
+        sys.exit("different: " + ", ".join(stale))
+    if check:
+        print("every program and write log is identical to the recording")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-// Runs a program on PicoRV32 and prints every write the core makes on its memory bus.
+// Runs a program on a core with PicoRV32's ports, and prints every write it makes on its memory
+// bus. The same file is compiled with the real PicoRV32 and with nomi's core.
 //
 //   picorv32-sim program.hex [latency] [max-cycles]
 //
@@ -46,6 +47,8 @@ int main(int argc, char **argv) {
 		core.p_clk.set<bool>(false);
 		core.step();
 		core.p_clk.set<bool>(true);
+		core.step();
+		// Outputs that are computed from registers only follow them in the next evaluation.
 		core.step();
 	};
 	core.p_resetn.set<bool>(false);

@@ -1,0 +1,11 @@
+/// Writes the RV32I core as Verilog, for `golden.py` and `area.sh`.
+Package {
+    name: "nomi.riscv_tools"
+    entry: "nomi.riscv_tools.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "nomi", source: .Path { path: "../../pkg/nomi" } }
+        Dep { name: "nomi.emit", source: .Path { path: "../../pkg/emit" } }
+        Dep { name: "nomi.riscv", source: .Path { path: "../../examples/riscv" } }
+    ]
+}

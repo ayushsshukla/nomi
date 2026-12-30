@@ -1,0 +1,23 @@
+/// Writes the RV32I core as one Verilog module, `nomi_rv32i`.
+///
+/// `blood run nomi.riscv_tools.main -- FILE.v`. The wrapper `picorv32.v` in this folder gives that
+/// module the ports of PicoRV32.
+namespace nomi.riscv_tools
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: nomi.riscv_tools FILE.v")
+            return 2
+        }
+        let core = nomi.elaborate(nomi.riscv.build()) catch {
+            nomi.Faults { list } => {
+                for f in list { std.sys.Stdio.eprintln("${f.code.text()}: ${f.at}") }
+                return 1
+            }
+        }
+        std.sys.write_text(args[0], nomi.emit.verilog(core))?
+        0
+    }
+}
