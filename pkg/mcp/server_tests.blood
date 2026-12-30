@@ -1,0 +1,76 @@
+namespace nomi.mcp
+
+priv const COUNTER: str = r#"{"name":"counter","signals":[{"name":"en","width":1,"op":"input"},{"name":"count","width":8,"op":"reg","next":"bumped","en":"en"},{"name":"one","width":8,"op":"const","value":1},{"name":"bumped","width":8,"op":"add","a":"count","b":"one"},{"name":"top","width":8,"op":"const","value":200},{"name":"ok","width":1,"op":"ltu","a":"count","b":"top"}],"outputs":[{"name":"q","signal":"count"}],"properties":[{"name":"small","kind":"check","signal":"ok"}]}"#
+
+priv fn session() -> nomi.agent.Session { nomi.agent.Session.new(std.crypto.SipKey.from_bytes([3; 16])) }
+
+/// Feeds the handshake and `requests`, each a method and its params, and gives back the answers in order.
+priv fn talk(requests: Vec<(str, str)>) -> Vec<str> needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { mcp.Error, mcp.stdio.Error, std.Malformed } {
+    std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    std.sys.Stdio.Capture.feed_text("\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    for i in 0..requests.len() {
+        let (method, params) = requests[i]
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":${i + 1},\"method\":\"$method\",\"params\":$params}\n")
+    }
+    serve(session())?
+    std.sys.Stdio.Capture.stdout_text()?.lines()
+}
+
+priv fn call(tool: str, arguments: str) -> (str, str) { ("tools/call", "{\"name\":\"$tool\",\"arguments\":$arguments}") }
+
+/// The `structuredContent` of an answer.
+priv fn result(line: str) -> std.json.Value fails { std.json.Bad, NotFound } {
+    std.json.Value.parse(line)?.get("result")?.get("structuredContent")?
+}
+
+test "load, a loop, its repair, a stale patch and a locked property" {
+    let load = "{\"id\":\"c\",\"circuit\":$COUNTER}"
+    let looped = r#"[{"edit":"rewire","name":"bumped","field":"a","to":"bumped"}]"#
+    let fixed = r#"[{"edit":"replace_signal","signal":{"name":"one","width":8,"op":"const","value":3}}]"#
+    let weaker = r#"[{"edit":"replace_signal","signal":{"name":"top","width":8,"op":"const","value":255}}]"#
+    // The revisions are hashes of the content, so another session gives the same ones.
+    let side = session()
+    let first = side.load(std.json.decode<nomi.agent.LoadRequest>(load)?)?.rev
+    let second = side.patch(std.json.decode<nomi.agent.PatchRequest>("{\"id\":\"c\",\"base_rev\":\"$first\",\"edits\":$fixed}")?)?.rev
+    provide { std.sys.Stdio.Capture } {
+        let lines = talk([
+            call("load", load),
+            call("patch", "{\"id\":\"c\",\"base_rev\":\"$first\",\"edits\":$looped}"),
+            call("patch", "{\"id\":\"c\",\"base_rev\":\"$first\",\"edits\":$fixed}"),
+            call("patch", "{\"id\":\"c\",\"base_rev\":\"$first\",\"edits\":$fixed}"),
+            call("patch", "{\"id\":\"c\",\"base_rev\":\"$second\",\"edits\":$weaker}"),
+            call("sim", r#"{"id":"c","watch":["q"],"steps":[{"set":{"en":1},"cycles":100}],"limit":2}"#),
+            call("show", r#"{"id":"c","signals":1}"#),
+        ])?
+        assert lines.len() == 8
+        assert result(lines[1])?.get("rev")?.as_str() == .Some(first.clone())
+
+        let refused = result(lines[2])?
+        assert lines[2].contains(r#""isError":true"#)
+        assert refused.get("problems")?.at(0)?.get("code")?.as_str() == .Some("comb_loop")
+        assert refused.get("problems")?.at(0)?.get("path")?.encode() == r#"["bumped"]"#
+        assert refused.get("rev")?.as_str() == .Some(first.clone())
+
+        assert result(lines[3])?.get("rev")?.as_str() == .Some(second.clone())
+        assert result(lines[4])?.get("problems")?.at(0)?.get("code")?.as_str() == .Some("stale_rev")
+        assert result(lines[4])?.get("rev")?.as_str() == .Some(second.clone())
+        let locked = result(lines[5])?.get("problems")?.at(0)?
+        assert locked.get("code")?.as_str() == .Some("spec_locked") && locked.get("path")?.encode() == r#"["top"]"#
+
+        let run = result(lines[6])?
+        assert run.get("stop")?.as_str() == .Some("check_broken") && run.get("at_cycle")?.as_u64() == .Some(67)
+        assert result(lines[7])?.get("problems")?.at(0)?.encode().contains(r#""code":"bad_request","place":"signals""#)
+    }
+}
+
+test "the tools and the guide are listed and readable" {
+    provide { std.sys.Stdio.Capture } {
+        let lines = talk([("tools/list", "{}"), ("resources/list", "{}"), ("resources/read", "{\"uri\":\"nomi://guide\"}"), ("resources/read", "{\"uri\":\"nomi://no\"}"), call("nothing", "{}")])?
+        let tools = std.json.Value.parse(lines[1])?.get("result")?.get("tools")?
+        assert tools.len() == nomi.agent.tools().len()
+        assert tools.at(2)?.get("inputSchema")?.get("required")?.encode() == r#"["id","base_rev","edits"]"#
+        assert lines[2].contains("nomi://guide")
+        assert std.json.Value.parse(lines[3])?.get("result")?.get("contents")?.at(0)?.get("text")?.as_str() == .Some(nomi.agent.GUIDE)
+        assert lines[4].contains("error") && lines[5].contains("error")
+    }
+}

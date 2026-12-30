@@ -1,0 +1,56 @@
+/// The MCP server: every operation of `nomi.agent` is a tool, and the guide is a resource.
+namespace nomi.mcp
+
+/// Where the guide is found.
+pub const GUIDE_URI: str = "nomi://guide"
+
+priv const INSTRUCTIONS: str = "Load a circuit as JSON, then show, patch and simulate it by signal name. Read nomi://guide first. Patches need the current rev, are all or nothing, and cannot change the properties."
+
+/// Tools and resources. Fails only when a schema is malformed, which the tests rule out.
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for t in nomi.agent.tools() {
+        let hints = mcp.Tool.Annotations { read_only_hint: .Some(t.read_only), destructive_hint: .Some(false), open_world_hint: .Some(false) }
+        tools.push(mcp.Tool.new(t.name.clone(), t.description.clone(), mcp.Schema.from_value(t.schema)?).with_annotations(move hints))
+    }
+    let guide = mcp.Resource {
+        uri: GUIDE_URI, name: "guide", description: .Some("The circuit format, the operations and a workflow."), mime_type: .Some("text/markdown"),
+    }
+    mcp.Catalog.new(tools: move tools, resources: .Static([guide]))?
+}
+
+/// Answers one tool call.
+priv fn run_tool(mut s: nomi.agent.Session, name: str, arguments: str) -> mcp.Tool.Result fails { mcp.Error } {
+    let .Some(a) = s.answer(name, arguments) else { return mcp.Tool.Result.error("There is no tool called $name.") }
+    let status: mcp.Tool.Status = if a.ok { .Ok } else { .Error }
+    mcp.Tool.Result { content: [.Text(a.json.clone())], structured: .Some(mcp.JsonValue.parse(a.json)?), status }
+}
+
+/// Serves on standard input and output until the input ends. Circuits live as long as the call.
+pub fn serve(move circuits: nomi.agent.Session) needs { std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+    let config = mcp.Session.Config { instructions: .Some(INSTRUCTIONS.clone()), ..mcp.Session.Config.new("nomi", "0.1.0") }
+    let session = mcp.Session.new(move config, catalog()?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let result = run_tool(mut circuits, call.name, call.arguments_raw)?
+                let _ = session.reply_tool(call.id, move result)
+            }
+            .ReadResource(request) => {
+                if request.uri == GUIDE_URI {
+                    let text = mcp.Resource.Contents.Text { uri: GUIDE_URI, mime_type: .Some("text/markdown"), text: nomi.agent.GUIDE }
+                    let _ = session.reply_resource_contents(request.id, [text])?
+                } else {
+                    let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Serves with a fresh session.
+pub fn serve_new() needs { std.sys.Stdio, std.sys.Random } fails { mcp.Error, mcp.stdio.Error, std.os.Errno } {
+    serve(nomi.agent.Session.new(std.crypto.SipKey.random()?))?
+}

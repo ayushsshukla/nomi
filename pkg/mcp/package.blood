@@ -1,0 +1,7 @@
+/// `nomi.mcp`: serves the agent operations as MCP tools over standard input and output.
+Package {
+    name: "nomi.mcp"
+    version: "0.1.0"
+    caps: [.Stdio, .Random]
+    deps: [Dep { name: "nomi.agent" }, Dep { name: "nomi.json" }, Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }]
+}
